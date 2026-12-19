@@ -25,6 +25,7 @@ from fonia.backend import (
     TranscriptionError,
 )
 from fonia.config import ConfigError, load_config
+from fonia.formats import TranscriptSegment
 from fonia.models import DEFAULT_LANGUAGE, DEFAULT_MODEL_ID, resolve_model_id
 from fonia.profiling import TranscriptionMetrics
 
@@ -406,17 +407,22 @@ class LiveTranscriptionServer:
         language: str | None,
         verbatim: bool | None,
         max_new_tokens: int | None,
-    ) -> tuple[str, TranscriptionMetrics]:
+        word_timestamps: bool = False,
+    ) -> tuple[str, TranscriptionMetrics, tuple[TranscriptSegment, ...]]:
         detailed_fn = getattr(self._transcriber, "transcribe_waveform_detailed", None)
         if callable(detailed_fn):
-            result = detailed_fn(
-                samples,
-                sampling_rate=sampling_rate,
-                language=language,
-                verbatim=verbatim,
-                max_new_tokens=max_new_tokens,
-            )
-            return str(result.text).strip(), result.metrics
+            kwargs_detailed: dict[str, object] = {
+                "sampling_rate": sampling_rate,
+                "language": language,
+                "verbatim": verbatim,
+                "max_new_tokens": max_new_tokens,
+            }
+            if word_timestamps:
+                kwargs_detailed["word_timestamps"] = True
+            result = detailed_fn(samples, **kwargs_detailed)
+            raw_segments = getattr(result, "segments", ())
+            segments = tuple(raw_segments) if isinstance(raw_segments, (list, tuple)) else ()
+            return str(result.text).strip(), result.metrics, segments
 
         started = time.perf_counter()
         kwargs: dict[str, object] = {"sampling_rate": sampling_rate}
@@ -435,7 +441,8 @@ class LiveTranscriptionServer:
             inference_s=elapsed_s,
             chunks=1 if text else 0,
         )
-        return text, metrics
+        segments = (TranscriptSegment(start=0.0, end=duration_s, text=text),) if text else ()
+        return text, metrics, segments
 
     def _handle_transcribe(
         self,
@@ -451,6 +458,7 @@ class LiveTranscriptionServer:
         language = _parse_optional_str(request, "language")
         verbatim = _parse_optional_bool(request, "verbatim")
         max_new_tokens = _parse_positive_int(request, "max_new_tokens")
+        word_timestamps = bool(_parse_optional_bool(request, "word_timestamps") or False)
 
         samples = audio
         if isinstance(samples, (bytes, bytearray)):
@@ -459,18 +467,20 @@ class LiveTranscriptionServer:
             samples = np.empty(0, dtype=np.float32)
 
         with self._model_lock:
-            text, metrics = self._run_transcription(
+            text, metrics, segments = self._run_transcription(
                 samples,
                 sampling_rate=sampling_rate,
                 language=language,
                 verbatim=verbatim,
                 max_new_tokens=max_new_tokens,
+                word_timestamps=word_timestamps,
             )
             self._increment_requests_served()
 
         return {
             "ok": True,
             "text": text,
+            "segments": [seg.to_dict() for seg in segments],
             "metrics": metrics.to_dict(),
         }
 
@@ -483,24 +493,27 @@ class LiveTranscriptionServer:
         language = _parse_optional_str(request, "language")
         verbatim = _parse_optional_bool(request, "verbatim")
         max_new_tokens = _parse_positive_int(request, "max_new_tokens")
+        word_timestamps = bool(_parse_optional_bool(request, "word_timestamps") or False)
 
         prepare_started = time.perf_counter()
         loaded = load_audio_waveform(Path(raw_path), keep_wav=keep_wav)
         prepare_s = time.perf_counter() - prepare_started
 
         with self._model_lock:
-            text, metrics = self._run_transcription(
+            text, metrics, segments = self._run_transcription(
                 loaded.samples,
                 sampling_rate=loaded.sample_rate,
                 language=language,
                 verbatim=verbatim,
                 max_new_tokens=max_new_tokens,
+                word_timestamps=word_timestamps,
             )
             self._increment_requests_served()
 
         return {
             "ok": True,
             "text": text,
+            "segments": [seg.to_dict() for seg in segments],
             "audio_strategy": loaded.strategy,
             "audio_prepare_s": prepare_s,
             "metrics": metrics.to_dict(),
@@ -609,7 +622,7 @@ class LiveTranscriptionClient:
             raise LiveServerError("Invalid info response from daemon.")
         return response
 
-    def transcribe_detailed(
+    def transcribe_waveform_response(
         self,
         samples: object,
         *,
@@ -617,7 +630,8 @@ class LiveTranscriptionClient:
         language: str | None = None,
         verbatim: bool | None = None,
         max_new_tokens: int | None = None,
-    ) -> tuple[str, TranscriptionMetrics]:
+        word_timestamps: bool = False,
+    ) -> dict[str, object]:
         import numpy as np
 
         contiguous = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
@@ -633,6 +647,8 @@ class LiveTranscriptionClient:
             payload["verbatim"] = verbatim
         if max_new_tokens is not None:
             payload["max_new_tokens"] = max_new_tokens
+        if word_timestamps:
+            payload["word_timestamps"] = True
 
         write_message(self.sock, payload, audio=audio_view)
         response, _ = read_message(self.sock)
@@ -640,7 +656,26 @@ class LiveTranscriptionClient:
             raise LiveServerError(str(error))
         if not response.get("ok", True):
             raise LiveServerError("Transcription failed on daemon.")
+        return response
 
+    def transcribe_detailed(
+        self,
+        samples: object,
+        *,
+        sampling_rate: int,
+        language: str | None = None,
+        verbatim: bool | None = None,
+        max_new_tokens: int | None = None,
+        word_timestamps: bool = False,
+    ) -> tuple[str, TranscriptionMetrics]:
+        response = self.transcribe_waveform_response(
+            samples,
+            sampling_rate=sampling_rate,
+            language=language,
+            verbatim=verbatim,
+            max_new_tokens=max_new_tokens,
+            word_timestamps=word_timestamps,
+        )
         raw_metrics = response.get("metrics")
         metrics = (
             TranscriptionMetrics.from_dict(raw_metrics)
@@ -675,6 +710,7 @@ class LiveTranscriptionClient:
         verbatim: bool | None = None,
         max_new_tokens: int | None = None,
         keep_wav: Path | None = None,
+        word_timestamps: bool = False,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "command": "transcribe_file",
@@ -688,6 +724,8 @@ class LiveTranscriptionClient:
             payload["max_new_tokens"] = max_new_tokens
         if keep_wav is not None:
             payload["keep_wav"] = str(Path(keep_wav).expanduser().resolve())
+        if word_timestamps:
+            payload["word_timestamps"] = True
 
         write_message(self.sock, payload)
         response, _ = read_message(self.sock)

@@ -4,14 +4,18 @@ from pathlib import Path
 
 def build_markdown(
     *,
-    source_path: Path,
+    source_path: Path | str,
     model_id: str,
     language: str,
     text: str,
     created_at: datetime | None = None,
 ) -> str:
     timestamp = (created_at or datetime.now(UTC)).astimezone().isoformat(timespec="seconds")
-    source = source_path.expanduser().resolve()
+    source = (
+        str(source_path.expanduser().resolve())
+        if isinstance(source_path, Path)
+        else str(source_path)
+    )
     return "\n".join(
         [
             "# Transcript",

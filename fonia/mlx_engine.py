@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 
+from fonia.formats import TranscriptSegment, WordTimestamp
 from fonia.models import COHERE_V2_LANGUAGES, DEFAULT_LANGUAGE
 from fonia.profiling import (
     TranscriptionMetrics,
@@ -17,8 +20,10 @@ from fonia.profiling import (
 logger = logging.getLogger(__name__)
 
 _GIB = 1024**3
+_MAX_ALIGNMENT_BYTES = 4 * _GIB
 _DEFAULT_SAMPLE_RATE = 16000
 _NO_SPACE_LANGUAGES = frozenset({"ja", "zh"})
+_ALIGNMENT_KEY_PREFIXES = ("word_timestamp_head.", "word_boundary_head.", "aux_ctc.")
 
 
 def _get_encoder_decoder(model: Any) -> tuple[Any, Any] | None:
@@ -97,6 +102,107 @@ def resolve_local_model_path(model_id: str) -> str:
     except Exception:
         logger.debug("Local HF cache lookup failed for %s", model_id, exc_info=True)
     return model_id
+
+
+def _has_alignment_heads_loaded(model: Any) -> bool:
+    return (
+        getattr(model, "word_timestamp_head", None) is not None
+        and getattr(model, "word_boundary_head", None) is not None
+    )
+
+
+def _supports_alignment_heads(model: Any) -> bool:
+    config = getattr(model, "config", None)
+    if config is None:
+        return False
+    return (
+        getattr(config, "word_timestamp_layer", None) is not None
+        and getattr(config, "word_boundary_layer", None) is not None
+        and getattr(config, "word_timestamp_vocab_size", None) is not None
+        and getattr(model, "_alignment_tokenizer", None) is not None
+        and callable(getattr(model, "_alignment_logits", None))
+    )
+
+
+def _find_alignment_weight_files(model_dir: Path) -> list[Path]:
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map", {})
+        names = sorted(
+            {
+                filename
+                for key, filename in weight_map.items()
+                if key.startswith(_ALIGNMENT_KEY_PREFIXES)
+            }
+        )
+        return [model_dir / name for name in names if (model_dir / name).is_file()]
+    return sorted(model_dir.glob("*.safetensors"))
+
+
+def _resolve_model_dir(model: Any, model_path: str | Path | None) -> Path | None:
+    candidates: list[str] = []
+    if model_path is not None:
+        candidates.append(str(model_path))
+    for attr in ("_fonia_model_path", "_fonia_model_id"):
+        raw = getattr(model, attr, None)
+        if isinstance(raw, (str, Path)) and str(raw):
+            candidates.append(str(raw))
+    for candidate in candidates:
+        resolved = Path(resolve_local_model_path(candidate))
+        if resolved.is_dir():
+            return resolved
+    return None
+
+
+def ensure_cohere_v2_alignment_heads(
+    model: Any,
+    model_path: str | Path | None = None,
+) -> bool:
+    """Load F32 alignment heads on demand from local safetensors when timestamps are requested."""
+    if not _supports_alignment_heads(model):
+        return False
+    if _has_alignment_heads_loaded(model):
+        return True
+
+    model_dir = _resolve_model_dir(model, model_path)
+    if model_dir is None:
+        logger.warning("Cannot locate local checkpoint directory to load alignment heads.")
+        return False
+
+    weight_files = _find_alignment_weight_files(model_dir)
+    if not weight_files:
+        return False
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_audio.stt.models.cohere_asr_v2.cohere_asr_v2 import WordBoundaryHead
+
+    started = time.perf_counter()
+    raw_weights: dict[str, Any] = {}
+    for file_path in weight_files:
+        loaded = mx.load(str(file_path))
+        if isinstance(loaded, dict):
+            for key, value in loaded.items():
+                if key.startswith(_ALIGNMENT_KEY_PREFIXES):
+                    raw_weights[key] = value
+    if not raw_weights:
+        return False
+
+    cfg = model.config
+    model.word_timestamp_head = [None] * cfg.word_timestamp_layer + [
+        nn.Conv1d(cfg.encoder_config["hidden_size"], cfg.word_timestamp_vocab_size, 1)
+    ]
+    model.word_boundary_head = WordBoundaryHead(cfg)
+    sanitized = model.sanitize(raw_weights)
+    model.load_weights(list(sanitized.items()), strict=False)
+    mx.eval(model.word_timestamp_head, model.word_boundary_head)
+    logger.debug(
+        "Loaded cohere_asr_v2 alignment heads on demand (%d tensors) in %.3fs",
+        len(sanitized),
+        time.perf_counter() - started,
+    )
+    return True
 
 
 def split_waveform_quiet_boundaries(
@@ -210,31 +316,62 @@ def _compact_cache(cache: list[dict[str, Any]], keep_indices: Any) -> None:
             layer_cache["cross"] = (ck[keep_indices], cv[keep_indices])
 
 
-def _encode_batch(
+def _encode_batch_with_alignment(
     model: Any,
     waveforms: list[Any],
     *,
     eval_interval: int | None = None,
-) -> tuple[Any, Any]:
+    capture_layers: tuple[int, ...] = (),
+) -> tuple[Any, Any, list[tuple[np.ndarray, np.ndarray, int]]]:
     import mlx.core as mx
 
     pair = _get_encoder_decoder(model)
     assert pair is not None
     encoder, decoder = pair
 
-    features, lengths = model._frontend(waveforms)
+    features, raw_lengths = model._frontend(waveforms)
     features = features.astype(_encoder_input_dtype(encoder))
-    x, lengths = encoder.subsampler(features, lengths)
+    x, lengths = encoder.subsampler(features, raw_lengths)
     valid = mx.arange(x.shape[1])[None, :] < lengths[:, None]
 
+    capture_set = set(capture_layers)
+    states: dict[int, Any] = {}
     for idx, layer in enumerate(encoder.layers):
         x = layer(x, valid)
+        if idx in capture_set:
+            states[idx] = x
         if eval_interval and (idx + 1) % eval_interval == 0:
             mx.eval(x)
 
     x = encoder.out_norm(x)
     memory = decoder.proj(x)
-    mx.eval(memory, valid)
+    if states:
+        mx.eval(memory, valid, *states.values())
+    else:
+        mx.eval(memory, valid)
+
+    alignment_items: list[tuple[np.ndarray, np.ndarray, int]] = []
+    if capture_set:
+        for row in range(int(memory.shape[0])):
+            raw_len = int(raw_lengths[row].item())
+            row_states = {layer_idx: val[row : row + 1] for layer_idx, val in states.items()}
+            ctc, boundary = model._alignment_logits(row_states, features[row : row + 1], raw_len)
+            alignment_items.append((ctc, boundary, raw_len))
+
+    return memory, valid, alignment_items
+
+
+def _encode_batch(
+    model: Any,
+    waveforms: list[Any],
+    *,
+    eval_interval: int | None = None,
+) -> tuple[Any, Any]:
+    memory, valid, _ = _encode_batch_with_alignment(
+        model,
+        waveforms,
+        eval_interval=eval_interval,
+    )
     return memory, valid
 
 
@@ -462,23 +599,31 @@ def _encode_chunks(
     sorted_chunks: list[np.ndarray],
     *,
     encoder_batch_size: int,
-) -> tuple[list[Any], list[Any]]:
+    capture_layers: tuple[int, ...] = (),
+) -> tuple[list[Any], list[Any], list[tuple[np.ndarray, np.ndarray, int]]]:
     import mlx.core as mx
 
     # Evaluate every 16 layers (3 syncs vs 48) to bound graph depth and peak RAM.
     eval_interval = 16
     sorted_memories: list[Any] = []
     sorted_valids: list[Any] = []
+    sorted_alignments: list[tuple[np.ndarray, np.ndarray, int]] = []
     for start in range(0, len(sorted_chunks), encoder_batch_size):
         batch_waves = [
             mx.array(chunk, dtype=mx.float32)
             for chunk in sorted_chunks[start : start + encoder_batch_size]
         ]
-        mem_batch, val_batch = _encode_batch(model, batch_waves, eval_interval=eval_interval)
+        mem_batch, val_batch, align_batch = _encode_batch_with_alignment(
+            model,
+            batch_waves,
+            eval_interval=eval_interval,
+            capture_layers=capture_layers,
+        )
         for row in range(int(mem_batch.shape[0])):
             sorted_memories.append(mem_batch[row : row + 1])
             sorted_valids.append(val_batch[row : row + 1])
-    return sorted_memories, sorted_valids
+        sorted_alignments.extend(align_batch)
+    return sorted_memories, sorted_valids, sorted_alignments
 
 
 def _decode_chunks(
@@ -515,6 +660,20 @@ def _decode_chunks(
     return sorted_token_lists, generation_tokens
 
 
+def _restore_chunk_texts(
+    model: Any,
+    sorted_token_lists: list[list[int]],
+    order: list[int],
+) -> list[str]:
+    ordered_tokens: list[list[int]] = [[] for _ in range(len(order))]
+    for sorted_pos, orig_idx in enumerate(order):
+        ordered_tokens[orig_idx] = sorted_token_lists[sorted_pos]
+    return [
+        str(model._tokenizer.decode(toks, skip_special_tokens=True)).strip()
+        for toks in ordered_tokens
+    ]
+
+
 def _restore_and_decode_text(
     model: Any,
     sorted_token_lists: list[list[int]],
@@ -522,14 +681,108 @@ def _restore_and_decode_text(
     *,
     language: str,
 ) -> str:
-    ordered_tokens: list[list[int]] = [[] for _ in range(len(order))]
-    for sorted_pos, orig_idx in enumerate(order):
-        ordered_tokens[orig_idx] = sorted_token_lists[sorted_pos]
-    chunk_texts = [
-        str(model._tokenizer.decode(toks, skip_special_tokens=True)).strip()
-        for toks in ordered_tokens
-    ]
+    chunk_texts = _restore_chunk_texts(model, sorted_token_lists, order)
     return _join_chunk_texts(chunk_texts, language)
+
+
+def _assign_words_to_segments(
+    chunk_bounds: list[tuple[float, float]],
+    chunk_texts: list[str],
+    timed_words: list[tuple[str, float, float]],
+) -> tuple[TranscriptSegment, ...]:
+    word_buckets: list[list[WordTimestamp]] = [[] for _ in chunk_bounds]
+    starts = [start for start, _ in chunk_bounds]
+    for word, start, end in timed_words:
+        idx = max(0, bisect_right(starts, start) - 1)
+        if idx + 1 < len(chunk_bounds):
+            cur_end = chunk_bounds[idx][1]
+            if start - cur_end > starts[idx + 1] - start:
+                idx += 1
+        word_buckets[idx].append(WordTimestamp(word=word, start=float(start), end=float(end)))
+
+    return tuple(
+        TranscriptSegment(
+            start=start,
+            end=end,
+            text=text,
+            words=tuple(words),
+        )
+        for (start, end), text, words in zip(chunk_bounds, chunk_texts, word_buckets, strict=True)
+    )
+
+
+def _align_cohere_chunks(
+    model: Any,
+    chunks: list[np.ndarray],
+    chunk_bounds: list[tuple[float, float]],
+    chunk_texts: list[str],
+    sorted_alignments: list[tuple[np.ndarray, np.ndarray, int]],
+    order: list[int],
+    *,
+    language: str,
+    sample_rate: int,
+) -> tuple[TranscriptSegment, ...]:
+    from mlx_audio.stt.models.cohere_asr_v2.alignment import (
+        QUIET_EDGE_MIN_DURATION,
+        ReferenceAligner,
+        _detect_quiet_spans,
+        _frame_rms,
+    )
+
+    cfg = model.config
+    subsampling_factor = cfg.encoder_config["subsampling_factor"]
+    hop_length = model._frontend.config.hop_length
+    aligner = ReferenceAligner(
+        model._tokenizer,
+        window=cfg.word_boundary_window_frames,
+        penalty=cfg.word_boundary_penalty,
+        min_duration=cfg.word_boundary_min_duration_frames,
+        subsampling_factor=subsampling_factor,
+        alignment_tokenizer=model._alignment_tokenizer,
+        hop_duration=hop_length / model._frontend.config.sample_rate,
+    )
+
+    ordered_alignments: list[tuple[np.ndarray, np.ndarray, int] | None] = [None] * len(order)
+    for sorted_pos, orig_idx in enumerate(order):
+        ordered_alignments[orig_idx] = sorted_alignments[sorted_pos]
+
+    total_frames = sum(int(chunk.shape[0]) // hop_length for chunk in chunks)
+    head_frames = total_frames // subsampling_factor + len(chunks)
+    logit_bytes = (head_frames * cfg.word_timestamp_vocab_size + 2 * total_frames) * 4
+    per_chunk = logit_bytes > _MAX_ALIGNMENT_BYTES
+
+    timestamp_chunks: list[dict[str, Any]] = []
+    timed_words: list[tuple[str, float, float]] = []
+    for idx, (chunk, (start_s, _), text) in enumerate(
+        zip(chunks, chunk_bounds, chunk_texts, strict=True)
+    ):
+        align_item = ordered_alignments[idx]
+        assert align_item is not None
+        ctc, boundary, length = align_item
+        timestamp_chunks.append(
+            {
+                "ctc": ctc,
+                "boundary": boundary,
+                "length": length,
+                "offset": start_s,
+                "text": text,
+                "silence_spans": _detect_quiet_spans(chunk, sample_rate),
+                "edge_silence_spans": _detect_quiet_spans(
+                    chunk,
+                    sample_rate,
+                    min_duration=QUIET_EDGE_MIN_DURATION,
+                ),
+                "frame_rms": _frame_rms(chunk, sample_rate),
+            }
+        )
+        if per_chunk or idx == len(chunks) - 1:
+            timed, missed, error = aligner.align_across(None, language, timestamp_chunks)
+            timestamp_chunks.clear()
+            timed_words.extend(timed)
+            if missed:
+                logger.warning("Cohere ASR alignment: %d unaligned words (%s)", len(missed), error)
+
+    return _assign_words_to_segments(chunk_bounds, chunk_texts, timed_words)
 
 
 def _compute_token_budget(model: Any, prompt_len: int, max_tokens: int) -> int:
@@ -611,7 +864,7 @@ def _resolve_batch_plan(
     return order, enc_bs, dec_bs
 
 
-def transcribe_cohere_v2(
+def transcribe_cohere_v2_detailed(
     model: Any,
     audio: str | Path | np.ndarray | Any,
     *,
@@ -621,11 +874,24 @@ def transcribe_cohere_v2(
     sample_rate: int | None = None,
     encoder_batch_size: int | None = None,
     decoder_batch_size: int | None = None,
-) -> tuple[str, TranscriptionMetrics]:
-    """Run fast batched MLX inference for cohere_asr_v2 and return (text, metrics)."""
+    word_timestamps: bool = False,
+) -> tuple[str, TranscriptionMetrics, tuple[TranscriptSegment, ...]]:
+    """Run fast batched MLX inference for cohere_asr_v2 and return (text, metrics, segments)."""
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
     normalized_language = _validate_cohere_language(language)
+
+    capture_layers: tuple[int, ...] = ()
+    if word_timestamps:
+        if ensure_cohere_v2_alignment_heads(model):
+            capture_layers = (
+                int(model.config.word_timestamp_layer),
+                int(model.config.word_boundary_layer),
+            )
+        else:
+            logger.warning(
+                "Alignment heads unavailable for this checkpoint; using chunk-level segments."
+            )
 
     reset_mlx_peak_memory()
     started = time.perf_counter()
@@ -638,17 +904,31 @@ def transcribe_cohere_v2(
     chunks = split_waveform_quiet_boundaries(waveform, sample_rate=target_sr)
     split_s = time.perf_counter() - split_start
     if not chunks:
-        return "", _build_metrics(
-            audio_duration_s=audio_duration_s, started=started, split_s=split_s
+        return (
+            "",
+            _build_metrics(audio_duration_s=audio_duration_s, started=started, split_s=split_s),
+            (),
         )
+
+    chunk_bounds: list[tuple[float, float]] = []
+    sample_offset = 0
+    for chunk in chunks:
+        sample_end = sample_offset + int(chunk.shape[0])
+        chunk_bounds.append(
+            (float(sample_offset) / float(target_sr), float(sample_end) / float(target_sr))
+        )
+        sample_offset = sample_end
 
     prompt_ids = list(model.prompt_tokens(normalized_language, transcript_mode))
     budget = _compute_token_budget(model, len(prompt_ids), max_tokens)
     order, enc_bs, dec_bs = _resolve_batch_plan(chunks, encoder_batch_size, decoder_batch_size)
 
     encode_start = time.perf_counter()
-    sorted_memories, sorted_valids = _encode_chunks(
-        model, [chunks[idx] for idx in order], encoder_batch_size=enc_bs
+    sorted_memories, sorted_valids, sorted_alignments = _encode_chunks(
+        model,
+        [chunks[idx] for idx in order],
+        encoder_batch_size=enc_bs,
+        capture_layers=capture_layers,
     )
     encode_s = time.perf_counter() - encode_start
 
@@ -663,8 +943,28 @@ def transcribe_cohere_v2(
     )
     decode_s = time.perf_counter() - decode_start
 
-    text = _restore_and_decode_text(model, sorted_token_lists, order, language=normalized_language)
-    return text, _build_metrics(
+    chunk_texts = _restore_chunk_texts(model, sorted_token_lists, order)
+    text = _join_chunk_texts(chunk_texts, normalized_language)
+
+    if capture_layers:
+        segments = _align_cohere_chunks(
+            model,
+            chunks,
+            chunk_bounds,
+            chunk_texts,
+            sorted_alignments,
+            order,
+            language=normalized_language,
+            sample_rate=target_sr,
+        )
+    else:
+        segments = tuple(
+            TranscriptSegment(start=start_s, end=end_s, text=chunk_text)
+            for (start_s, end_s), chunk_text in zip(chunk_bounds, chunk_texts, strict=True)
+            if chunk_text
+        )
+
+    metrics = _build_metrics(
         audio_duration_s=audio_duration_s,
         started=started,
         split_s=split_s,
@@ -676,3 +976,30 @@ def transcribe_cohere_v2(
         prompt_tokens=len(prompt_ids) * len(chunks),
         generation_tokens=generation_tokens,
     )
+    return text, metrics, segments
+
+
+def transcribe_cohere_v2(
+    model: Any,
+    audio: str | Path | np.ndarray | Any,
+    *,
+    language: str = DEFAULT_LANGUAGE,
+    transcript_mode: str = "clean",
+    max_tokens: int = 512,
+    sample_rate: int | None = None,
+    encoder_batch_size: int | None = None,
+    decoder_batch_size: int | None = None,
+) -> tuple[str, TranscriptionMetrics]:
+    """Run fast batched MLX inference for cohere_asr_v2 and return (text, metrics)."""
+    text, metrics, _ = transcribe_cohere_v2_detailed(
+        model,
+        audio,
+        language=language,
+        transcript_mode=transcript_mode,
+        max_tokens=max_tokens,
+        sample_rate=sample_rate,
+        encoder_batch_size=encoder_batch_size,
+        decoder_batch_size=decoder_batch_size,
+        word_timestamps=False,
+    )
+    return text, metrics

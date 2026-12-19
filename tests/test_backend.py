@@ -400,7 +400,7 @@ class BackendTests(unittest.TestCase):
             },
         )
 
-    @patch("fonia.backend.transcribe_cohere_v2")
+    @patch("fonia.backend.transcribe_cohere_v2_detailed")
     @patch("fonia.backend.load_audio_waveform")
     @patch("fonia.backend.is_cohere_v2_model", return_value=True)
     @patch("fonia.backend.load_mlx_model")
@@ -417,7 +417,7 @@ class BackendTests(unittest.TestCase):
             strategy="wav_fast_path",
         )
         metrics = TranscriptionMetrics(audio_duration_s=1.0, inference_s=0.1, chunks=1)
-        run_engine.return_value = (" Fast transcript. ", metrics)
+        run_engine.return_value = (" Fast transcript. ", metrics, ())
 
         transcriber = SpeechTranscriber(
             language="auto",
@@ -509,6 +509,77 @@ class BackendTests(unittest.TestCase):
 
         with self.assertRaisesRegex(TranscriptionError, "MLX model did not return text"):
             transcriber.transcribe_waveform(object(), sampling_rate=16000)
+
+    @patch("fonia.backend.optimize_cohere_v2_model")
+    @patch("fonia.backend.is_cohere_v2_model", return_value=True)
+    @patch("fonia.backend.resolve_local_model_path", return_value="/cache/snap")
+    @patch("mlx_audio.stt.load")
+    def test_load_mlx_model_keeps_alignment_heads_when_requested(
+        self, stt_load, _resolve_path, _is_v2, optimize_model
+    ) -> None:
+        fake = FakeMlxModel()
+        stt_load.return_value = fake
+
+        loaded = load_mlx_model(DEFAULT_MODEL_ID, keep_alignment_heads=True)
+
+        self.assertIs(loaded, fake)
+        optimize_model.assert_not_called()
+
+    @patch("fonia.backend.load_mlx_model")
+    def test_fallback_extracts_whisper_segments_and_parakeet_sentences(self, load_model) -> None:
+        from types import SimpleNamespace
+
+        whisper_out = SimpleNamespace(
+            text="Hello world.",
+            segments=[
+                {
+                    "start": 0.0,
+                    "end": 1.5,
+                    "text": "Hello world.",
+                    "words": [{"word": "Hello", "start": 0.0, "end": 0.6}],
+                }
+            ],
+        )
+
+        class WhisperLike:
+            def generate(self, audio: object, *, word_timestamps: bool = False) -> object:
+                self.word_timestamps = word_timestamps
+                return whisper_out
+
+        whisper = WhisperLike()
+        load_model.return_value = whisper
+        t = SpeechTranscriber(model_id="whisper")
+        res = t.transcribe_waveform_detailed(
+            np.zeros(16000, dtype=np.float32), sampling_rate=16000, word_timestamps=True
+        )
+        self.assertTrue(whisper.word_timestamps)
+        self.assertEqual(len(res.segments), 1)
+        self.assertEqual(res.segments[0].words[0].word, "Hello")
+
+        parakeet_out = SimpleNamespace(
+            text="Hi",
+            sentences=[
+                SimpleNamespace(
+                    text="Hi",
+                    start=0.1,
+                    end=0.4,
+                    tokens=[SimpleNamespace(text="Hi", start=0.1, end=0.4)],
+                )
+            ],
+        )
+
+        class ParakeetLike:
+            def generate(self, audio: object) -> object:
+                return parakeet_out
+
+        load_model.return_value = ParakeetLike()
+        t_p = SpeechTranscriber(model_id="parakeet")
+        res_p = t_p.transcribe_waveform_detailed(
+            np.zeros(16000, dtype=np.float32), sampling_rate=16000
+        )
+        self.assertEqual(len(res_p.segments), 1)
+        self.assertEqual(res_p.segments[0].text, "Hi")
+        self.assertEqual(res_p.segments[0].words[0].word, "Hi")
 
 
 if __name__ == "__main__":

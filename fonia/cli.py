@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fonia import __version__
-from fonia.audio import AudioPreparationError, LoadedAudio, load_audio_waveform
+from fonia.audio import (
+    AudioPreparationError,
+    LoadedAudio,
+    load_audio_from_bytes,
+    load_audio_waveform,
+)
 from fonia.config import (
     VALID_CONFIG_KEYS,
     ConfigError,
@@ -22,6 +27,15 @@ from fonia.config import (
     reset_config,
     set_config_value,
     unset_config_value,
+)
+from fonia.formats import (
+    OUTPUT_FORMATS,
+    TIMESTAMP_FORMATS,
+    TranscriptSegment,
+    build_json_payload,
+    format_transcript,
+    resolve_output_format,
+    write_formatted_output,
 )
 from fonia.live import (
     AudioSegment,
@@ -35,7 +49,6 @@ from fonia.live import (
     should_emit_live_text,
     write_live_markdown_header,
 )
-from fonia.markdown import write_markdown
 from fonia.models import (
     DEFAULT_LANGUAGE,
     DEFAULT_MODEL_ID,
@@ -52,6 +65,7 @@ from fonia.profiling import (
 )
 
 if TYPE_CHECKING:
+    from fonia.backend import SpeechTranscriber
     from fonia.daemon import LiveTranscriptionClient
 
 logger = logging.getLogger(__name__)
@@ -64,6 +78,9 @@ _VALUE_OPTIONS: frozenset[str] = frozenset(
     {
         "-o",
         "--output",
+        "--out-dir",
+        "-f",
+        "--format",
         "-m",
         "--model",
         "-l",
@@ -76,14 +93,17 @@ _VALUE_OPTIONS: frozenset[str] = frozenset(
 )
 _TOP_LEVEL_EPILOG = """\
 Examples:
-  fonia audio.m4a                   Transcribe an audio file (default shortcut)
-  fonia audio.m4a -l en -o out.md   Transcribe in English and save Markdown
-  fonia audio.m4a -m nano           Use a preset (default, bf16, nano, parakeet, qwen, whisper)
-  fonia live                        Start live microphone dictation
-  fonia daemon start                Start the warm background daemon
-  fonia models                      List model presets and cache/daemon status
-  fonia languages -m default        Show supported languages for a model
-  fonia config set language en      Persist a default option in ~/.config/fonia/config.toml
+  fonia audio.m4a                         Transcribe an audio file (default shortcut)
+  fonia audio.m4a -o out.srt              Generate SRT subtitles with word timestamps
+  fonia audio.m4a --format json           Emit structured JSON for jq and scripts
+  cat audio.mp3 | fonia -                 Transcribe audio piped via stdin
+  fonia *.m4a --out-dir out/ -f md        Batch-transcribe multiple files into a directory
+  fonia audio.m4a -m nano                 Use a preset (default, bf16, nano, parakeet, qwen, whisper)
+  fonia live                              Start live microphone dictation
+  fonia daemon start                      Start the warm background daemon
+  fonia models                            List model presets and cache/daemon status
+  fonia languages -m default              Show supported languages for a model
+  fonia config set language en            Persist a default option in ~/.config/fonia/config.toml
 """
 
 
@@ -96,7 +116,7 @@ def normalize_argv(argv: Sequence[str]) -> list[str]:
     idx = 0
     while idx < len(tokens):
         token = tokens[idx]
-        if token == "--":
+        if token == "--" or token == "-":
             return ["transcribe", *tokens]
         if token in _VALUE_OPTIONS:
             idx += 2
@@ -192,10 +212,29 @@ def _add_diagnostic_arguments(
 def _configure_transcribe_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "audio",
-        type=Path,
-        help="Audio file to transcribe (e.g. .m4a, .wav, .mp3, .flac).",
+        nargs="+",
+        type=str,
+        help="Audio file(s) to transcribe (e.g. .m4a, .wav, .mp3, .flac), or '-' for stdin.",
     )
     _add_shared_transcription_arguments(parser)
+    parser.add_argument(
+        "-f",
+        "--format",
+        choices=list(OUTPUT_FORMATS),
+        default=None,
+        help="Output format (txt, md, json, srt, vtt). Inferred from -o extension or defaults to txt.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory for batch transcription (writes one file per input).",
+    )
+    parser.add_argument(
+        "--word-timestamps",
+        action="store_true",
+        help="Compute word-level timestamps (automatic for srt/vtt; optional for json).",
+    )
     parser.add_argument(
         "--keep-wav",
         type=Path,
@@ -518,6 +557,21 @@ def _validate_audio_source(audio_path: Path) -> Path:
     return source
 
 
+def _read_stdin_bytes() -> bytes:
+    return sys.stdin.buffer.read()
+
+
+def _parse_response_segments(resp: Mapping[str, object]) -> tuple[TranscriptSegment, ...]:
+    raw_segments = resp.get("segments")
+    if not isinstance(raw_segments, list):
+        return ()
+    parsed: list[TranscriptSegment] = []
+    for item in raw_segments:
+        if isinstance(item, Mapping):
+            parsed.append(TranscriptSegment.from_dict(item))
+    return tuple(parsed)
+
+
 def _build_daemon_profile_report(
     resp: Mapping[str, object],
     args: argparse.Namespace,
@@ -525,6 +579,8 @@ def _build_daemon_profile_report(
     connect_s: float,
     rpc_s: float,
     total_s: float,
+    audio_prepare_s_override: float | None = None,
+    audio_strategy_override: str | None = None,
 ) -> ProfileReport:
     raw_metrics = resp.get("metrics")
     metrics = (
@@ -532,14 +588,20 @@ def _build_daemon_profile_report(
         if isinstance(raw_metrics, Mapping)
         else TranscriptionMetrics()
     )
-    raw_prepare = resp.get("audio_prepare_s", 0.0)
-    prepare_s = (
-        float(raw_prepare)
-        if isinstance(raw_prepare, (int, float)) and not isinstance(raw_prepare, bool)
-        else 0.0
+    if audio_prepare_s_override is not None:
+        prepare_s = audio_prepare_s_override
+    else:
+        raw_prepare = resp.get("audio_prepare_s", 0.0)
+        prepare_s = (
+            float(raw_prepare)
+            if isinstance(raw_prepare, (int, float)) and not isinstance(raw_prepare, bool)
+            else 0.0
+        )
+    audio_strategy = audio_strategy_override or str(resp.get("audio_strategy", "unknown"))
+    ipc_overhead_s = max(
+        0.0,
+        rpc_s - (0.0 if audio_prepare_s_override is not None else prepare_s) - metrics.inference_s,
     )
-    audio_strategy = str(resp.get("audio_strategy", "unknown"))
-    ipc_overhead_s = max(0.0, rpc_s - prepare_s - metrics.inference_s)
     return ProfileReport.from_metrics(
         mode="file",
         execution_path="daemon",
@@ -555,14 +617,11 @@ def _build_daemon_profile_report(
     )
 
 
-def _try_file_via_daemon(
-    source: Path,
+def _connect_file_daemon(
     args: argparse.Namespace,
-    *,
-    total_start: float,
-) -> tuple[str | None, ProfileReport | None, str]:
+) -> tuple[LiveTranscriptionClient | None, float, str]:
     if args.no_daemon:
-        return (None, None, "cold")
+        return (None, 0.0, "cold")
 
     from fonia.daemon import LiveServerError, LiveTranscriptionClient
 
@@ -571,46 +630,26 @@ def _try_file_via_daemon(
         client = LiveTranscriptionClient.connect(timeout_seconds=0.2)
     except LiveServerError as exc:
         logger.debug("Daemon unreachable in file mode: %s", exc)
-        return (None, None, "cold")
+        return (None, 0.0, "cold")
 
     try:
-        try:
-            info = client.info()
-        except LiveServerError as exc:
-            logger.debug("Daemon info failed in file mode: %s", exc)
-            return (None, None, "cold")
-
-        connect_s = time.perf_counter() - t_conn_start
-        daemon_model = _extract_daemon_model(info)
-        if daemon_model != args.model:
-            print(
-                f"Daemon running with model {daemon_model}; loading {args.model} locally.",
-                file=sys.stderr,
-            )
-            return (None, None, "daemon_fallback")
-
-        logger.debug("Using warm daemon (%s) for %s", daemon_model, source.name)
-        t_rpc_start = time.perf_counter()
-        resp = client.transcribe_file(
-            source,
-            language=args.language,
-            verbatim=args.verbatim,
-            max_new_tokens=args.max_new_tokens,
-            keep_wav=args.keep_wav,
-        )
-        rpc_s = time.perf_counter() - t_rpc_start
-    finally:
+        info = client.info()
+    except LiveServerError as exc:
         client.close()
+        logger.debug("Daemon info failed in file mode: %s", exc)
+        return (None, 0.0, "cold")
 
-    text = str(resp.get("text", "")).strip()
-    report = _build_daemon_profile_report(
-        resp,
-        args,
-        connect_s=connect_s,
-        rpc_s=rpc_s,
-        total_s=time.perf_counter() - total_start,
-    )
-    return (text, report, "daemon")
+    connect_s = time.perf_counter() - t_conn_start
+    daemon_model = _extract_daemon_model(info)
+    if daemon_model != args.model:
+        client.close()
+        print(
+            f"Daemon running with model {daemon_model}; loading {args.model} locally.",
+            file=sys.stderr,
+        )
+        return (None, 0.0, "daemon_fallback")
+
+    return (client, connect_s, "daemon")
 
 
 def _load_audio_timed(source: Path, *, keep_wav: Path | None) -> tuple[LoadedAudio, float]:
@@ -619,37 +658,154 @@ def _load_audio_timed(source: Path, *, keep_wav: Path | None) -> tuple[LoadedAud
     return loaded, time.perf_counter() - started
 
 
-def _run_file_cold(
-    source: Path,
+def _load_stdin_timed(*, keep_wav: Path | None) -> tuple[LoadedAudio, float]:
+    started = time.perf_counter()
+    loaded = load_audio_from_bytes(_read_stdin_bytes(), keep_wav=keep_wav)
+    return loaded, time.perf_counter() - started
+
+
+def _transcribe_via_daemon_client(
+    client: LiveTranscriptionClient,
+    source: Path | str,
     args: argparse.Namespace,
     *,
-    execution_path: str,
+    connect_s: float,
     total_start: float,
-) -> tuple[str, ProfileReport]:
-    from fonia.backend import SpeechTranscriber
-
-    print(f"Loading model: {args.model}", file=sys.stderr)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        audio_future = executor.submit(_load_audio_timed, source, keep_wav=args.keep_wav)
-        t_load_start = time.perf_counter()
-        try:
-            transcriber = SpeechTranscriber(
+    word_timestamps: bool,
+) -> tuple[str, tuple[TranscriptSegment, ...], ProfileReport]:
+    if isinstance(source, str):
+        loaded, audio_prepare_s = _load_stdin_timed(keep_wav=args.keep_wav)
+        t_rpc_start = time.perf_counter()
+        if word_timestamps:
+            resp = client.transcribe_waveform_response(
+                loaded.samples,
+                sampling_rate=loaded.sample_rate,
                 language=args.language,
-                model_id=args.model,
-                device=args.device,
+                verbatim=args.verbatim,
+                max_new_tokens=args.max_new_tokens,
+                word_timestamps=True,
+            )
+        else:
+            resp = client.transcribe_waveform_response(
+                loaded.samples,
+                sampling_rate=loaded.sample_rate,
+                language=args.language,
                 verbatim=args.verbatim,
                 max_new_tokens=args.max_new_tokens,
             )
-        except BaseException:
-            audio_future.cancel()
-            raise
-        load_s = time.perf_counter() - t_load_start
-        loaded, audio_prepare_s = audio_future.result()
+        rpc_s = time.perf_counter() - t_rpc_start
+        report = _build_daemon_profile_report(
+            resp,
+            args,
+            connect_s=connect_s,
+            rpc_s=rpc_s,
+            total_s=time.perf_counter() - total_start,
+            audio_prepare_s_override=audio_prepare_s,
+            audio_strategy_override=loaded.strategy,
+        )
+    else:
+        logger.debug("Using warm daemon (%s) for %s", args.model, source.name)
+        t_rpc_start = time.perf_counter()
+        if word_timestamps:
+            resp = client.transcribe_file(
+                source,
+                language=args.language,
+                verbatim=args.verbatim,
+                max_new_tokens=args.max_new_tokens,
+                keep_wav=args.keep_wav,
+                word_timestamps=True,
+            )
+        else:
+            resp = client.transcribe_file(
+                source,
+                language=args.language,
+                verbatim=args.verbatim,
+                max_new_tokens=args.max_new_tokens,
+                keep_wav=args.keep_wav,
+            )
+        rpc_s = time.perf_counter() - t_rpc_start
+        report = _build_daemon_profile_report(
+            resp,
+            args,
+            connect_s=connect_s,
+            rpc_s=rpc_s,
+            total_s=time.perf_counter() - total_start,
+        )
 
-    result = transcriber.transcribe_waveform_detailed(
-        loaded.samples,
-        sampling_rate=loaded.sample_rate,
+    text = str(resp.get("text", "")).strip()
+    segments = _parse_response_segments(resp)
+    return text, segments, report
+
+
+def _create_local_transcriber(
+    args: argparse.Namespace, *, word_timestamps: bool
+) -> SpeechTranscriber:
+    from fonia.backend import SpeechTranscriber
+
+    if word_timestamps:
+        return SpeechTranscriber(
+            language=args.language,
+            model_id=args.model,
+            device=args.device,
+            verbatim=args.verbatim,
+            max_new_tokens=args.max_new_tokens,
+            keep_alignment_heads=True,
+        )
+    return SpeechTranscriber(
+        language=args.language,
+        model_id=args.model,
+        device=args.device,
+        verbatim=args.verbatim,
+        max_new_tokens=args.max_new_tokens,
     )
+
+
+def _transcribe_cold_item(
+    source: Path | str,
+    args: argparse.Namespace,
+    *,
+    transcriber: SpeechTranscriber | None,
+    execution_path: str,
+    total_start: float,
+    word_timestamps: bool,
+) -> tuple[str, tuple[TranscriptSegment, ...], ProfileReport, SpeechTranscriber]:
+    if transcriber is None:
+        print(f"Loading model: {args.model}", file=sys.stderr)
+        if isinstance(source, str):
+            loaded, audio_prepare_s = _load_stdin_timed(keep_wav=args.keep_wav)
+            t_load_start = time.perf_counter()
+            transcriber = _create_local_transcriber(args, word_timestamps=word_timestamps)
+            load_s = time.perf_counter() - t_load_start
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                audio_future = executor.submit(_load_audio_timed, source, keep_wav=args.keep_wav)
+                t_load_start = time.perf_counter()
+                try:
+                    transcriber = _create_local_transcriber(args, word_timestamps=word_timestamps)
+                except BaseException:
+                    audio_future.cancel()
+                    raise
+                load_s = time.perf_counter() - t_load_start
+                loaded, audio_prepare_s = audio_future.result()
+    else:
+        load_s = 0.0
+        if isinstance(source, str):
+            loaded, audio_prepare_s = _load_stdin_timed(keep_wav=args.keep_wav)
+        else:
+            loaded, audio_prepare_s = _load_audio_timed(source, keep_wav=args.keep_wav)
+
+    if word_timestamps:
+        result = transcriber.transcribe_waveform_detailed(
+            loaded.samples,
+            sampling_rate=loaded.sample_rate,
+            word_timestamps=True,
+        )
+    else:
+        result = transcriber.transcribe_waveform_detailed(
+            loaded.samples,
+            sampling_rate=loaded.sample_rate,
+        )
+
     report = ProfileReport.from_metrics(
         mode="file",
         execution_path=execution_path,
@@ -663,7 +819,9 @@ def _run_file_cold(
         total_s=time.perf_counter() - total_start,
         metrics=result.metrics,
     )
-    return result.text, report
+    raw_segments = getattr(result, "segments", ())
+    segments = tuple(raw_segments) if isinstance(raw_segments, (list, tuple)) else ()
+    return result.text, segments, report, transcriber
 
 
 def _emit_profile(report: ProfileReport, args: argparse.Namespace) -> None:
@@ -674,52 +832,187 @@ def _emit_profile(report: ProfileReport, args: argparse.Namespace) -> None:
         logger.debug("Saved profiling report to: %s", written)
 
 
+def _validate_file_mode_args(args: argparse.Namespace) -> tuple[list[Path | str], str, bool]:
+    raw_inputs: list[str] = list(args.audio) if isinstance(args.audio, list) else [str(args.audio)]
+    if args.output is not None and args.out_dir is not None:
+        raise AudioPreparationError("Cannot combine -o/--output with --out-dir.")
+    if len(raw_inputs) > 1 and args.output is not None:
+        raise AudioPreparationError(
+            "Use --out-dir instead of -o/--output for multiple input files."
+        )
+    if len(raw_inputs) > 1 and args.keep_wav is not None:
+        raise AudioPreparationError("--keep-wav can only be used with a single input.")
+    if raw_inputs.count("-") > 1:
+        raise AudioPreparationError("stdin ('-') can only be specified once.")
+
+    sources: list[Path | str] = []
+    for item in raw_inputs:
+        if item == "-":
+            sources.append("stdin")
+        else:
+            sources.append(_validate_audio_source(Path(item)))
+
+    out_format = resolve_output_format(args.format, args.output, args.out_dir)
+    word_timestamps = bool(args.word_timestamps) or (out_format in TIMESTAMP_FORMATS)
+    return sources, out_format, word_timestamps
+
+
+def _allocate_batch_output_path(
+    out_dir: Path,
+    source: Path | str,
+    fmt: str,
+    used_names: set[str],
+) -> Path:
+    stem = "stdin" if isinstance(source, str) else source.stem
+    candidate = f"{stem}.{fmt}"
+    if candidate not in used_names:
+        used_names.add(candidate)
+        return out_dir / candidate
+    suffix = 2
+    while f"{stem}_{suffix}.{fmt}" in used_names:
+        suffix += 1
+    unique_name = f"{stem}_{suffix}.{fmt}"
+    used_names.add(unique_name)
+    return out_dir / unique_name
+
+
+def _write_stdout_text(content: str) -> None:
+    if not content:
+        print()
+    elif content.endswith("\n"):
+        sys.stdout.write(content)
+    else:
+        print(content)
+
+
 def run_file_mode(args: argparse.Namespace) -> int:
-    t_total_start = time.perf_counter()
     try:
-        source = _validate_audio_source(args.audio)
-    except AudioPreparationError as exc:
+        sources, out_format, word_timestamps = _validate_file_mode_args(args)
+    except (AudioPreparationError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     from fonia.backend import TranscriptionError
     from fonia.daemon import LiveServerError
 
+    is_batch = len(sources) > 1
+    transcript_mode = "verbatim" if args.verbatim else "clean"
+    daemon_client, connect_s, execution_path = _connect_file_daemon(args)
+    local_transcriber: SpeechTranscriber | None = None
+    used_names: set[str] = set()
+    batch_json_items: list[dict[str, object]] = []
+    failures = 0
+
     try:
-        text, report, execution_path = _try_file_via_daemon(
-            source,
-            args,
-            total_start=t_total_start,
-        )
-        if text is None or report is None:
-            text, report = _run_file_cold(
-                source,
-                args,
-                execution_path=execution_path,
-                total_start=t_total_start,
-            )
-    except (AudioPreparationError, TranscriptionError, LiveServerError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        for idx, source in enumerate(sources, start=1):
+            t_item_start = time.perf_counter()
+            try:
+                if daemon_client is not None:
+                    text, segments, report = _transcribe_via_daemon_client(
+                        daemon_client,
+                        source,
+                        args,
+                        connect_s=connect_s if idx == 1 else 0.0,
+                        total_start=t_item_start,
+                        word_timestamps=word_timestamps,
+                    )
+                else:
+                    text, segments, report, local_transcriber = _transcribe_cold_item(
+                        source,
+                        args,
+                        transcriber=local_transcriber,
+                        execution_path=execution_path,
+                        total_start=t_item_start,
+                        word_timestamps=word_timestamps,
+                    )
+            except (AudioPreparationError, TranscriptionError, LiveServerError) as exc:
+                if not is_batch:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+                label = source if isinstance(source, str) else source.name
+                print(f"Error ({label}): {exc}", file=sys.stderr)
+                failures += 1
+                continue
+
+            _emit_profile(report, args)
+
+            if args.out_dir is not None:
+                dest_path = _allocate_batch_output_path(
+                    args.out_dir, source, out_format, used_names
+                )
+                formatted = format_transcript(
+                    out_format,
+                    source=source,
+                    model_id=args.model,
+                    language=args.language,
+                    transcript_mode=transcript_mode,
+                    duration_seconds=report.audio_duration_s,
+                    text=text,
+                    segments=segments,
+                )
+                written = write_formatted_output(dest_path, formatted)
+                if is_batch:
+                    label = source if isinstance(source, str) else source.name
+                    print(
+                        f"[{idx}/{len(sources)}] {label} -> {written} ({report.total_s:.2f}s)",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"Transcript saved to: {written}", file=sys.stderr)
+            elif args.output is not None:
+                formatted = format_transcript(
+                    out_format,
+                    source=source,
+                    model_id=args.model,
+                    language=args.language,
+                    transcript_mode=transcript_mode,
+                    duration_seconds=report.audio_duration_s,
+                    text=text,
+                    segments=segments,
+                )
+                written = write_formatted_output(args.output, formatted)
+                print(f"Transcript saved to: {written}", file=sys.stderr)
+            elif is_batch and out_format == "json":
+                source_str = str(source) if isinstance(source, Path) else source
+                batch_json_items.append(
+                    build_json_payload(
+                        source=source_str,
+                        model_id=args.model,
+                        language=args.language,
+                        transcript_mode=transcript_mode,
+                        duration_seconds=report.audio_duration_s,
+                        text=text,
+                        segments=segments,
+                    )
+                )
+            else:
+                formatted = format_transcript(
+                    out_format,
+                    source=source,
+                    model_id=args.model,
+                    language=args.language,
+                    transcript_mode=transcript_mode,
+                    duration_seconds=report.audio_duration_s,
+                    text=text,
+                    segments=segments,
+                )
+                if is_batch:
+                    label = source if isinstance(source, str) else source.name
+                    if idx > 1:
+                        print()
+                    print(f"==> {label} <==")
+                _write_stdout_text(formatted)
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
+    finally:
+        if daemon_client is not None:
+            daemon_client.close()
 
-    _emit_profile(report, args)
+    if is_batch and args.out_dir is None and out_format == "json":
+        sys.stdout.write(json.dumps(batch_json_items, indent=2, ensure_ascii=False) + "\n")
 
-    if args.output is None:
-        print(text)
-        return 0
-
-    destination = write_markdown(
-        args.output,
-        source_path=args.audio,
-        model_id=args.model,
-        language=args.language,
-        text=text,
-    )
-    print(f"Transcript saved to: {destination}", file=sys.stderr)
-    return 0
+    return 1 if failures > 0 else 0
 
 
 def _prepare_live_output(args: argparse.Namespace) -> Path | None:

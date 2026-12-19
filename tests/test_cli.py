@@ -144,7 +144,7 @@ class StartupAndDispatchTests(unittest.TestCase):
     def test_transcribe_subcommand_accepts_filename_matching_subcommand(self) -> None:
         args = build_parser().parse_args(normalize_argv(["transcribe", "live", "-l", "fr"]))
         self.assertEqual(args.command, "transcribe")
-        self.assertEqual(args.audio, Path("live"))
+        self.assertEqual(args.audio, ["live"])
         self.assertEqual(args.language, "fr")
 
     def test_parse_input_device(self) -> None:
@@ -847,6 +847,187 @@ class LiveModeTests(unittest.TestCase):
         self.assertEqual(exit_code, 130)
         self.assertIn("Finishing pending transcription...", stderr.getvalue())
         self.assertIn("Interrupted.", stderr.getvalue())
+
+
+class FormatsStdinAndBatchTests(unittest.TestCase):
+    def test_normalize_argv_handles_stdin_and_format_options(self) -> None:
+        self.assertEqual(normalize_argv(["-"]), ["transcribe", "-"])
+        self.assertEqual(normalize_argv(["-", "live"]), ["transcribe", "-", "live"])
+        self.assertEqual(
+            normalize_argv(["-f", "json", "audio.m4a"]),
+            ["transcribe", "-f", "json", "audio.m4a"],
+        )
+        self.assertEqual(
+            normalize_argv(["--out-dir", "out", "a.m4a", "b.m4a"]),
+            ["transcribe", "--out-dir", "out", "a.m4a", "b.m4a"],
+        )
+
+    def test_format_json_srt_vtt_and_word_timestamps_flag(self) -> None:
+        from fonia.formats import TranscriptSegment, WordTimestamp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "clip.wav"
+            audio.write_bytes(b"wav")
+            client = _mock_daemon_client(text="Hello world.")
+            client.transcribe_file.return_value["segments"] = [
+                TranscriptSegment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello world.",
+                    words=(
+                        WordTimestamp("Hello", 0.0, 0.5),
+                        WordTimestamp("world.", 0.6, 1.2),
+                    ),
+                ).to_dict()
+            ]
+
+            out_json = io.StringIO()
+            with (
+                patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                patch("fonia.daemon.LiveTranscriptionClient.connect", return_value=client),
+                redirect_stdout(out_json),
+            ):
+                self.assertEqual(main([str(audio), "--format", "json"]), 0)
+            parsed = json.loads(out_json.getvalue())
+            self.assertEqual(parsed["text"], "Hello world.")
+            self.assertEqual(len(parsed["segments"]), 1)
+            # Standard JSON does not force word_timestamps unless requested.
+            self.assertNotIn("word_timestamps", client.transcribe_file.call_args.kwargs)
+
+            out_srt = Path(tmp) / "subs.srt"
+            with (
+                patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                patch("fonia.daemon.LiveTranscriptionClient.connect", return_value=client),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(main([str(audio), "-o", str(out_srt)]), 0)
+            self.assertTrue(client.transcribe_file.call_args.kwargs.get("word_timestamps"))
+            srt_text = out_srt.read_text(encoding="utf-8")
+            self.assertIn("00:00:00,000 --> 00:00:01,200", srt_text)
+            self.assertIn("Hello world.", srt_text)
+
+            out_vtt = io.StringIO()
+            with (
+                patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                patch("fonia.daemon.LiveTranscriptionClient.connect", return_value=client),
+                redirect_stdout(out_vtt),
+            ):
+                self.assertEqual(main([str(audio), "-f", "vtt"]), 0)
+            self.assertTrue(out_vtt.getvalue().startswith("WEBVTT\n\n"))
+
+    def test_stdin_routes_via_daemon_waveform_ipc(self) -> None:
+        loaded = LoadedAudio(
+            samples=[0.1] * 1600,
+            sample_rate=16000,
+            duration_seconds=0.1,
+            strategy="stdin_ffmpeg_pipe",
+        )
+        client = _mock_daemon_client(text="From pipe.")
+        client.transcribe_waveform_response.return_value = {
+            "ok": True,
+            "text": "From pipe.",
+            "segments": [{"start": 0.0, "end": 0.1, "text": "From pipe."}],
+            "metrics": _sample_metrics(duration_s=0.1).to_dict(),
+        }
+
+        stdout = io.StringIO()
+        with (
+            patch("fonia.cli.load_config", return_value=FoniaConfig()),
+            patch("fonia.cli._read_stdin_bytes", return_value=b"fake-bytes"),
+            patch("fonia.cli.load_audio_from_bytes", return_value=loaded),
+            patch("fonia.daemon.LiveTranscriptionClient.connect", return_value=client),
+            redirect_stdout(stdout),
+        ):
+            exit_code = main(["-", "--format", "json"])
+
+        self.assertEqual(exit_code, 0)
+        parsed = json.loads(stdout.getvalue())
+        self.assertEqual(parsed["source"], "stdin")
+        self.assertEqual(parsed["text"], "From pipe.")
+        client.transcribe_waveform_response.assert_called_once()
+
+    def test_batch_multi_file_reuses_transcriber_and_handles_collisions_and_json_array(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            f1 = dir_a / "memo.wav"
+            f2 = dir_b / "memo.wav"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+            out_dir = Path(tmp) / "out"
+
+            loaded = LoadedAudio(
+                samples=[0.0] * 1600,
+                sample_rate=16000,
+                duration_seconds=0.1,
+                strategy="wav_fast_path",
+            )
+            transcriber = MagicMock()
+            transcriber.transcribe_waveform_detailed.side_effect = [
+                TranscriptionResult(text="First.", metrics=_sample_metrics()),
+                TranscriptionResult(text="Second.", metrics=_sample_metrics()),
+            ]
+
+            stderr = io.StringIO()
+            with (
+                patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                patch("fonia.cli.load_audio_waveform", return_value=loaded),
+                patch("fonia.backend.SpeechTranscriber", return_value=transcriber) as cls_mock,
+                redirect_stderr(stderr),
+            ):
+                exit_code = main(
+                    [str(f1), str(f2), "--out-dir", str(out_dir), "--no-daemon", "-f", "txt"]
+                )
+
+            self.assertEqual(exit_code, 0)
+            cls_mock.assert_called_once()
+            self.assertEqual((out_dir / "memo.txt").read_text(encoding="utf-8").strip(), "First.")
+            self.assertEqual(
+                (out_dir / "memo_2.txt").read_text(encoding="utf-8").strip(), "Second."
+            )
+
+            # Batch JSON on stdout emits a JSON array.
+            transcriber.transcribe_waveform_detailed.side_effect = [
+                TranscriptionResult(text="One.", metrics=_sample_metrics()),
+                TranscriptionResult(text="Two.", metrics=_sample_metrics()),
+            ]
+            stdout = io.StringIO()
+            with (
+                patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                patch("fonia.cli.load_audio_waveform", return_value=loaded),
+                patch("fonia.backend.SpeechTranscriber", return_value=transcriber),
+                redirect_stdout(stdout),
+                redirect_stderr(io.StringIO()),
+            ):
+                exit_code = main([str(f1), str(f2), "--no-daemon", "-f", "json"])
+            self.assertEqual(exit_code, 0)
+            items = json.loads(stdout.getvalue())
+            self.assertEqual([item["text"] for item in items], ["One.", "Two."])
+
+    def test_batch_flag_conflicts_fail_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = Path(tmp) / "a.wav"
+            f2 = Path(tmp) / "b.wav"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+
+            for argv in (
+                [str(f1), "-o", "x.md", "--out-dir", "out"],
+                [str(f1), str(f2), "-o", "x.md"],
+                [str(f1), str(f2), "--keep-wav", "k.wav"],
+                ["-", "-"],
+            ):
+                stderr = io.StringIO()
+                with (
+                    patch("fonia.cli.load_config", return_value=FoniaConfig()),
+                    redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(argv), 1)
+                self.assertIn("Error:", stderr.getvalue())
 
 
 if __name__ == "__main__":

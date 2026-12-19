@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from fonia.audio import load_audio_waveform
+from fonia.formats import TranscriptSegment, WordTimestamp
 from fonia.mlx_engine import (
     is_cohere_v2_model,
     optimize_cohere_v2_model,
     resolve_local_model_path,
-    transcribe_cohere_v2,
+    transcribe_cohere_v2_detailed,
 )
 from fonia.models import (
     BF16_MODEL_ID as BF16_MODEL_ID,
@@ -46,6 +47,7 @@ class TranscriptionError(RuntimeError):
 class TranscriptionResult:
     text: str
     metrics: TranscriptionMetrics
+    segments: tuple[TranscriptSegment, ...] = ()
 
 
 class MlxTranscriptionOutput(Protocol):
@@ -56,7 +58,7 @@ class MlxSpeechModel(Protocol):
     def generate(self, audio: object, **kwargs: object) -> MlxTranscriptionOutput: ...
 
 
-def load_mlx_model(model_id: str) -> MlxSpeechModel:
+def load_mlx_model(model_id: str, *, keep_alignment_heads: bool = False) -> MlxSpeechModel:
     try:
         from mlx_audio.stt import load
     except ImportError as exc:
@@ -68,7 +70,10 @@ def load_mlx_model(model_id: str) -> MlxSpeechModel:
     resolved_model = resolve_local_model_path(model_id)
     model = load(resolved_model)
     if is_cohere_v2_model(model):
-        optimize_cohere_v2_model(model)
+        model._fonia_model_id = model_id
+        model._fonia_model_path = resolved_model
+        if not keep_alignment_heads:
+            optimize_cohere_v2_model(model)
     logger.debug("Loaded MLX model %s in %.3fs", model_id, time.perf_counter() - started)
     return cast(MlxSpeechModel, model)
 
@@ -178,6 +183,7 @@ def _build_fallback_options(
     eff_mode: str,
     eff_max_tokens: int,
     sampling_rate: int | None,
+    word_timestamps: bool = False,
 ) -> dict[str, object]:
     if is_kwargs_only:
         options: dict[str, object] = {
@@ -187,6 +193,8 @@ def _build_fallback_options(
         }
         if sampling_rate is not None:
             options["sample_rate"] = sampling_rate
+        if word_timestamps:
+            options["word_timestamps"] = True
         return options
 
     options = {}
@@ -196,6 +204,8 @@ def _build_fallback_options(
         options["max_tokens"] = eff_max_tokens
     if "sample_rate" in option_params and sampling_rate is not None:
         options["sample_rate"] = sampling_rate
+    if word_timestamps and "word_timestamps" in option_params:
+        options["word_timestamps"] = True
     if "language" in option_params:
         if eff_language == "auto" and "transcript_mode" not in option_params:
             options["language"] = None
@@ -204,6 +214,52 @@ def _build_fallback_options(
         else:
             options["language"] = eff_language
     return options
+
+
+def _extract_fallback_segments(
+    output: object,
+    *,
+    text: str,
+    duration_s: float,
+) -> tuple[TranscriptSegment, ...]:
+    raw_segments = getattr(output, "segments", None)
+    if isinstance(raw_segments, list) and raw_segments:
+        parsed: list[TranscriptSegment] = []
+        for item in raw_segments:
+            if isinstance(item, dict):
+                seg = TranscriptSegment.from_dict(item)
+                if seg.text.strip():
+                    parsed.append(seg)
+        if parsed:
+            return tuple(parsed)
+
+    raw_sentences = getattr(output, "sentences", None)
+    if isinstance(raw_sentences, list) and raw_sentences:
+        parsed_sentences: list[TranscriptSegment] = []
+        for sentence in raw_sentences:
+            s_text = str(getattr(sentence, "text", "")).strip()
+            if not s_text:
+                continue
+            s_start = _extract_float_attr(sentence, "start", 0.0)
+            s_end = _extract_float_attr(sentence, "end", s_start)
+            raw_tokens = getattr(sentence, "tokens", None)
+            words: list[WordTimestamp] = []
+            if isinstance(raw_tokens, list):
+                for tok in raw_tokens:
+                    tok_text = str(getattr(tok, "text", "")).strip()
+                    if tok_text:
+                        t_start = _extract_float_attr(tok, "start", s_start)
+                        t_end = _extract_float_attr(tok, "end", t_start)
+                        words.append(WordTimestamp(word=tok_text, start=t_start, end=t_end))
+            parsed_sentences.append(
+                TranscriptSegment(start=s_start, end=s_end, text=s_text, words=tuple(words))
+            )
+        if parsed_sentences:
+            return tuple(parsed_sentences)
+
+    if text.strip():
+        return (TranscriptSegment(start=0.0, end=max(0.0, duration_s), text=text.strip()),)
+    return ()
 
 
 def _prepare_fallback_audio(
@@ -253,6 +309,7 @@ class SpeechTranscriber:
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
         encoder_batch_size: int | None = None,
         decoder_batch_size: int | None = None,
+        keep_alignment_heads: bool = False,
     ) -> None:
         if device not in {"auto", "mps"}:
             warnings.warn(
@@ -272,7 +329,11 @@ class SpeechTranscriber:
         self.decoder_batch_size = decoder_batch_size
 
         try:
-            self.model = load_mlx_model(resolved_model_id)
+            self.model = (
+                load_mlx_model(resolved_model_id, keep_alignment_heads=True)
+                if keep_alignment_heads
+                else load_mlx_model(resolved_model_id)
+            )
         except Exception as exc:
             if isinstance(exc, TranscriptionError):
                 raise
@@ -299,6 +360,7 @@ class SpeechTranscriber:
         language: str | None = None,
         verbatim: bool | None = None,
         max_new_tokens: int | None = None,
+        word_timestamps: bool = False,
     ) -> TranscriptionResult:
         if is_cohere_v2_model(self.model):
             try:
@@ -311,6 +373,7 @@ class SpeechTranscriber:
                 language=language,
                 verbatim=verbatim,
                 max_new_tokens=max_new_tokens,
+                word_timestamps=word_timestamps,
             )
 
         return self._transcribe_generic_fallback(
@@ -319,6 +382,7 @@ class SpeechTranscriber:
             language=language,
             verbatim=verbatim,
             max_new_tokens=max_new_tokens,
+            word_timestamps=word_timestamps,
         )
 
     def transcribe_file(
@@ -344,6 +408,7 @@ class SpeechTranscriber:
         language: str | None = None,
         verbatim: bool | None = None,
         max_new_tokens: int | None = None,
+        word_timestamps: bool = False,
     ) -> TranscriptionResult:
         eff_language, eff_mode, eff_max_tokens = self._resolve_options(
             language=language,
@@ -353,7 +418,7 @@ class SpeechTranscriber:
 
         if is_cohere_v2_model(self.model):
             try:
-                text, metrics = transcribe_cohere_v2(
+                text, metrics, segments = transcribe_cohere_v2_detailed(
                     self.model,
                     audio,
                     language=eff_language,
@@ -362,8 +427,9 @@ class SpeechTranscriber:
                     sample_rate=sampling_rate,
                     encoder_batch_size=self.encoder_batch_size,
                     decoder_batch_size=self.decoder_batch_size,
+                    word_timestamps=word_timestamps,
                 )
-                return TranscriptionResult(text=text.strip(), metrics=metrics)
+                return TranscriptionResult(text=text.strip(), metrics=metrics, segments=segments)
             except Exception as exc:
                 if isinstance(exc, TranscriptionError):
                     raise
@@ -375,6 +441,7 @@ class SpeechTranscriber:
             language=language,
             verbatim=verbatim,
             max_new_tokens=max_new_tokens,
+            word_timestamps=word_timestamps,
         )
 
     def transcribe_waveform(
@@ -411,6 +478,7 @@ class SpeechTranscriber:
         language: str | None,
         verbatim: bool | None,
         max_new_tokens: int | None,
+        word_timestamps: bool = False,
     ) -> TranscriptionResult:
         eff_language, eff_mode, eff_max_tokens = self._resolve_options(
             language=language,
@@ -426,6 +494,7 @@ class SpeechTranscriber:
             eff_mode=eff_mode,
             eff_max_tokens=eff_max_tokens,
             sampling_rate=sampling_rate,
+            word_timestamps=word_timestamps,
         )
         accepts_sample_rate = is_kwargs_only or ("sample_rate" in option_params)
 
@@ -454,7 +523,12 @@ class SpeechTranscriber:
             elapsed_s=elapsed_s,
             text=text,
         )
-        return TranscriptionResult(text=text, metrics=metrics)
+        segments = _extract_fallback_segments(
+            output,
+            text=text,
+            duration_s=metrics.audio_duration_s,
+        )
+        return TranscriptionResult(text=text, metrics=metrics, segments=segments)
 
 
 def extract_transcription_text(output: object) -> str:
@@ -476,6 +550,7 @@ def transcribe_audio_detailed(
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     encoder_batch_size: int | None = None,
     decoder_batch_size: int | None = None,
+    word_timestamps: bool = False,
 ) -> TranscriptionResult:
     if audio_path is None and waveform is None:
         raise TranscriptionError("Provide either audio_path or waveform.")
@@ -488,14 +563,16 @@ def transcribe_audio_detailed(
             max_new_tokens=max_new_tokens,
             encoder_batch_size=encoder_batch_size,
             decoder_batch_size=decoder_batch_size,
+            keep_alignment_heads=word_timestamps,
         )
         if waveform is not None:
             return transcriber.transcribe_waveform_detailed(
                 waveform,
                 sampling_rate=sampling_rate,
+                word_timestamps=word_timestamps,
             )
         assert audio_path is not None
-        return transcriber.transcribe_file_detailed(audio_path)
+        return transcriber.transcribe_file_detailed(audio_path, word_timestamps=word_timestamps)
     except Exception as exc:
         if isinstance(exc, TranscriptionError):
             raise

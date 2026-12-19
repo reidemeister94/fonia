@@ -17,6 +17,7 @@ from fonia.audio import (
     build_ffmpeg_command,
     build_ffmpeg_pipe_command,
     find_ffmpeg,
+    load_audio_from_bytes,
     load_audio_waveform,
     prepare_audio,
 )
@@ -381,6 +382,39 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(kept_info.samplerate, 16000)
             self.assertEqual(kept_info.channels, 1)
             self.assertEqual(kept_info.frames, 8000)
+
+    def test_load_audio_from_bytes_rejects_empty_and_spools_on_pipe_error(self) -> None:
+        with self.assertRaisesRegex(AudioPreparationError, "No audio data received on stdin"):
+            load_audio_from_bytes(b"")
+
+        pcm = np.zeros(1600, dtype=np.float32).tobytes()
+        pipe_fail = subprocess.CompletedProcess(
+            args=["ffmpeg"], returncode=1, stdout=b"", stderr=b"moov atom not found"
+        )
+        spool_ok = subprocess.CompletedProcess(
+            args=["ffmpeg"], returncode=0, stdout=pcm, stderr=b""
+        )
+        with (
+            patch("fonia.audio.find_ffmpeg", return_value="ffmpeg"),
+            patch("fonia.audio.subprocess.run", side_effect=[pipe_fail, spool_ok]) as run_mock,
+        ):
+            loaded = load_audio_from_bytes(b"fake-m4a-bytes")
+
+        self.assertEqual(loaded.strategy, "stdin_ffmpeg_spool")
+        self.assertEqual(loaded.sample_rate, 16000)
+        self.assertAlmostEqual(loaded.duration_seconds, 0.1, places=4)
+        self.assertEqual(run_mock.call_count, 2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not available in PATH")
+    def test_load_audio_from_bytes_real_ffmpeg_pipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.wav"
+            _write_sine_wav(source, sample_rate=16000, channels=1, duration_seconds=0.25)
+            loaded = load_audio_from_bytes(source.read_bytes())
+
+        self.assertEqual(loaded.strategy, "stdin_ffmpeg_pipe")
+        self.assertEqual(loaded.sample_rate, 16000)
+        self.assertAlmostEqual(loaded.duration_seconds, 0.25, places=3)
 
 
 if __name__ == "__main__":
