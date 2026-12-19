@@ -4,7 +4,7 @@
 ![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=flat-square)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square)
 ![MLX 0.33+](https://img.shields.io/badge/MLX-0.33%2B-1168BD?style=flat-square)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](https://github.com/reidemeister94/fonia/blob/main/LICENSE)
 ![Model: Apache 2.0](https://img.shields.io/badge/Model-Apache%202.0-D97706?style=flat-square)
 
 Local multilingual speech-to-text CLI and warm daemon for Apple Silicon using MLX. Transcribe audio and video files, dictate live from your microphone, pipe `stdin` into `jq`, batch-process folders, generate word-timed `.srt`/`.vtt` subtitles on demand, and switch between 6 MLX models (`Cohere 2`, `Nano`, `Parakeet`, `Qwen3`, `Whisper`) with one flag. Runs at **86-88x real-time** with **0% hallucinations on silence**, **~2.3 GiB active RAM**, and zero network calls after model download.
@@ -18,7 +18,7 @@ fonia *.m4a --out-dir transcripts/ --format md              # multi-file batch, 
 fonia live                                                  # live microphone dictation (<100 ms warm)
 ```
 
-![fonia terminal demo](docs/assets/demo.gif)
+![fonia terminal demo](https://raw.githubusercontent.com/reidemeister94/fonia/main/docs/assets/demo.gif)
 
 ## Features
 
@@ -31,7 +31,7 @@ fonia live                                                  # live microphone di
 - **Non-blocking live dictation**: continuous microphone capture with pause detection, adaptive silence threshold, and sub-100 ms warm response.
 - **Reproducible benchmarks & profiling**: `fonia bench public` compares Fonia head-to-head against stock `mlx-audio`, Whisper, and Parakeet on public LibriSpeech audio; `--profile` inspects per-stage timings.
 
-For implementation details (batched Conformer/decoder engine, zero-copy PCM IPC, and memory measurements), see the [Architecture Guide](docs/architecture.md).
+For implementation details (batched Conformer/decoder engine, zero-copy PCM IPC, and memory measurements), see the [Architecture Guide](https://github.com/reidemeister94/fonia/blob/main/docs/architecture.md).
 
 ## Setup
 
@@ -193,17 +193,17 @@ Reproduce on your Mac in one command (`fonia bench public`). Measured on **Apple
 
 ## Architecture
 
-See [Architecture Atlas](docs/architecture/README.md) for the system, runtime, MLX engine, and data-contract diagrams, and [Architecture Guide](docs/architecture.md) for detailed explanations.
+See [Architecture Atlas](https://github.com/reidemeister94/fonia/blob/main/docs/architecture/README.md) for the system, runtime, MLX engine, and data-contract diagrams, and [Architecture Guide](https://github.com/reidemeister94/fonia/blob/main/docs/architecture.md) for detailed explanations.
 
 ## Documentation
 
-- [Architecture Atlas](docs/architecture/README.md)
-- [Architecture Guide](docs/architecture.md)
-- [Architecture & Design Chronicle](docs/chronicles/2026-12-19__fonia-architecture.md)
-- [Knowledge Map](docs/ATLAS.md)
+- [Architecture Atlas](https://github.com/reidemeister94/fonia/blob/main/docs/architecture/README.md)
+- [Architecture Guide](https://github.com/reidemeister94/fonia/blob/main/docs/architecture.md)
+- [Architecture & Design Chronicle](https://github.com/reidemeister94/fonia/blob/main/docs/chronicles/2026-12-19__fonia-architecture.md)
+- [Knowledge Map](https://github.com/reidemeister94/fonia/blob/main/docs/ATLAS.md)
 
 ## Contributing & License
 
-- Contributions, local workflow, and PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Source code: [MIT License](LICENSE)
+- Contributions, local workflow, and PR checklist: [CONTRIBUTING.md](https://github.com/reidemeister94/fonia/blob/main/CONTRIBUTING.md)
+- Source code: [MIT License](https://github.com/reidemeister94/fonia/blob/main/LICENSE)
 - Default model weights (`Cohere Transcribe 2`): Apache 2.0 License
