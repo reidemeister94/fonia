@@ -1153,10 +1153,9 @@ def _build_live_result_handler(
     segment_records: list[dict[str, float]],
 ) -> Callable[[AudioSegment, str, float], None]:
     def on_result(segment: AudioSegment, text: str, latency_s: float) -> None:
-        status_display.clear()
-        emit_live_text(
-            text,
-            output_path=output_path,
+        cleaned = text.strip()
+        emitted = should_emit_live_text(
+            cleaned,
             language=args.language,
             segment=segment,
             filter_enabled=not args.no_live_text_filter,
@@ -1170,12 +1169,33 @@ def _build_live_result_handler(
                 "rtfx": rtfx,
             }
         )
-        if args.profile:
-            print(
-                f"[profile-live] audio={segment.duration_seconds:.2f}s "
-                f"speech={segment.speech_seconds:.2f}s infer={latency_s:.3f}s "
-                f"rtfx={rtfx:.2f}x",
-                file=sys.stderr,
+        writes_terminal = (emitted and output_path is None) or args.profile
+        if writes_terminal:
+            with status_display.suspend():
+                if emitted:
+                    emit_live_text(
+                        cleaned,
+                        output_path=output_path,
+                        language=args.language,
+                        segment=segment,
+                        filter_enabled=False,
+                        write_progress_dot=not status_display.enabled,
+                    )
+                if args.profile:
+                    print(
+                        f"[profile-live] audio={segment.duration_seconds:.2f}s "
+                        f"speech={segment.speech_seconds:.2f}s infer={latency_s:.3f}s "
+                        f"rtfx={rtfx:.2f}x",
+                        file=sys.stderr,
+                    )
+        elif emitted:
+            emit_live_text(
+                cleaned,
+                output_path=output_path,
+                language=args.language,
+                segment=segment,
+                filter_enabled=False,
+                write_progress_dot=not status_display.enabled,
             )
 
     return on_result
@@ -1307,6 +1327,7 @@ def emit_live_text(
     language: str,
     segment: AudioSegment | None,
     filter_enabled: bool,
+    write_progress_dot: bool = True,
 ) -> None:
     cleaned = text.strip()
     if not should_emit_live_text(
@@ -1317,14 +1338,13 @@ def emit_live_text(
     ):
         return
     if output_path is None:
-        sys.stdout.write(cleaned)
-        sys.stdout.write(" ")
+        sys.stdout.write(f"{cleaned}\n")
         sys.stdout.flush()
     else:
         append_live_markdown_chunk(output_path, cleaned)
-        print(".", end="", file=sys.stderr, flush=True)
+        if write_progress_dot:
+            print(".", end="", file=sys.stderr, flush=True)
 
 
 def finish_live_output(output_path: Path | None) -> None:
-    if output_path is None:
-        print()
+    _ = output_path

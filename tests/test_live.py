@@ -3,6 +3,7 @@ import itertools
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from contextlib import redirect_stderr
@@ -545,10 +546,49 @@ class LiveTests(unittest.TestCase):
         display.clear()
         self.assertEqual(tty.getvalue(), after_first_clear)
         self.assertIn(
-            "\r\033[K[speaking 3.5s | RMS 0.031 / 0.008 | queue: 2 | last: 0.18s]",
+            "\r[speaking 3.5s | RMS 0.031 / 0.008 | queue: 2 | last: 0.18s]\033[K",
             tty.getvalue(),
         )
         self.assertTrue(tty.getvalue().endswith("\r\033[K"))
+
+    def test_status_display_skips_duplicate_frames_and_suspends_atomically(self) -> None:
+        tty = _FakeTTYStream(tty=True)
+        display = LiveStatusDisplay(stream=tty)
+
+        display.update("listening", rms=0.003, threshold=0.008)
+        after_first = tty.getvalue()
+        display.update("listening", rms=0.003, threshold=0.008)
+        self.assertEqual(tty.getvalue(), after_first)
+
+        display.clear()
+        after_clear = tty.getvalue()
+        display.update("listening", rms=0.003, threshold=0.008)
+        self.assertNotEqual(tty.getvalue(), after_clear)
+
+        entered = threading.Event()
+        updater_done = threading.Event()
+
+        def concurrent_update() -> None:
+            entered.wait(timeout=2.0)
+            display.update("listening", rms=0.004, threshold=0.008)
+            updater_done.set()
+
+        thread = threading.Thread(target=concurrent_update)
+        thread.start()
+
+        with display.suspend():
+            entered.set()
+            time.sleep(0.05)
+            # Concurrent update must wait until suspend exits.
+            self.assertFalse(updater_done.is_set())
+            tty.write("transcript line\n")
+
+        thread.join(timeout=2.0)
+        self.assertTrue(updater_done.is_set())
+        rendered = tty.getvalue()
+        transcript_pos = rendered.index("transcript line\n")
+        post_update_pos = rendered.index("[listening | RMS 0.004 / 0.008]")
+        self.assertLess(transcript_pos, post_update_pos)
 
 
 if __name__ == "__main__":

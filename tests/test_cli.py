@@ -732,7 +732,7 @@ class LiveModeTests(unittest.TestCase):
             payload = json.loads(profile_json.read_text(encoding="utf-8"))
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual(stdout.getvalue(), "hello everyone how are you \n")
+        self.assertEqual(stdout.getvalue(), "hello everyone how are you\n")
         self.assertIn("[profile-live]", stderr.getvalue())
         self.assertIn("Stopped.", stderr.getvalue())
         self.assertEqual(client.transcribe.call_args.kwargs["language"], "en")
@@ -767,7 +767,7 @@ class LiveModeTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertIn("Daemon running with model different/model", stderr.getvalue())
-        self.assertEqual(stdout.getvalue(), "local live speech works \n")
+        self.assertEqual(stdout.getvalue(), "local live speech works\n")
         client.close.assert_called_once()
 
         for flag in ("--no-daemon", "--no-live-daemon"):
@@ -847,6 +847,99 @@ class LiveModeTests(unittest.TestCase):
         self.assertEqual(exit_code, 130)
         self.assertIn("Finishing pending transcription...", stderr.getvalue())
         self.assertIn("Interrupted.", stderr.getvalue())
+
+    def test_live_tty_transcript_survives_status_bar_updates(self) -> None:
+        class _SharedTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        def render_tty_screen(raw: str) -> list[str]:
+            lines: list[list[str]] = [[]]
+            col = 0
+            i = 0
+            while i < len(raw):
+                if raw.startswith("\033[K", i):
+                    del lines[-1][col:]
+                    i += 3
+                elif raw[i] == "\r":
+                    col = 0
+                    i += 1
+                elif raw[i] == "\n":
+                    lines.append([])
+                    col = 0
+                    i += 1
+                else:
+                    if col < len(lines[-1]):
+                        lines[-1][col] = raw[i]
+                    else:
+                        lines[-1].append(raw[i])
+                    col += 1
+                    i += 1
+            return ["".join(line) for line in lines]
+
+        emitted = threading.Event()
+
+        def transcribe(_samples, **_kwargs) -> str:
+            emitted.set()
+            return "hello everyone how are you"
+
+        client = _mock_daemon_client()
+        client.transcribe.side_effect = transcribe
+
+        speech = _make_speech_frames(8, amplitude=0.2)
+        pause = _make_speech_frames(8, amplitude=0.0)
+        post_silence = _make_speech_frames(4, amplitude=0.001)
+
+        def fake_mic(**_kwargs):
+            yield from speech
+            yield from pause
+            self.assertTrue(emitted.wait(timeout=2.0))
+            # Let worker finish on_result before subsequent status bar redraws.
+            import time
+
+            time.sleep(0.05)
+            yield from post_silence
+            raise KeyboardInterrupt
+
+        tty = _SharedTTY()
+        with (
+            patch("fonia.cli.load_config", return_value=FoniaConfig()),
+            patch("fonia.daemon.LiveTranscriptionClient.connect", return_value=client),
+            patch("fonia.cli.iter_microphone_chunks", side_effect=fake_mic),
+            redirect_stdout(tty),
+            redirect_stderr(tty),
+        ):
+            exit_code = main(["live"])
+
+        self.assertEqual(exit_code, 0)
+        screen = render_tty_screen(tty.getvalue())
+        self.assertIn("hello everyone how are you", screen)
+
+    def test_live_filtered_empty_result_does_not_clear_status_bar(self) -> None:
+        from fonia.cli import _build_live_result_handler, build_parser
+        from fonia.live import AudioSegment, LiveStatusDisplay
+
+        class _TTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        tty = _TTY()
+        display = LiveStatusDisplay(stream=tty, enabled=True)
+        display.update("listening", rms=0.003, threshold=0.008)
+        before = tty.getvalue()
+
+        args = build_parser().parse_args(["live"])
+        records: list[dict[str, float]] = []
+        handler = _build_live_result_handler(
+            args,
+            output_path=None,
+            status_display=display,
+            segment_records=records,
+        )
+        handler(AudioSegment([0.0] * 16000, 1.0, 0.5, 4, 2), "", 0.1)
+
+        self.assertEqual(tty.getvalue(), before)
+        self.assertEqual(len(records), 1)
 
 
 class FormatsStdinAndBatchTests(unittest.TestCase):

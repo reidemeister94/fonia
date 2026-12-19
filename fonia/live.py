@@ -8,7 +8,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -603,6 +603,7 @@ class LiveStatusDisplay:
         self._enabled = enabled and bool(getattr(self._stream, "isatty", lambda: False)())
         self._lock = threading.Lock()
         self._visible = False
+        self._last_line: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -628,19 +629,36 @@ class LiveStatusDisplay:
             parts.append(f"last: {last_latency_s:.2f}s")
         line = f"[{' | '.join(parts)}]"
         with self._lock:
-            self._stream.write(f"\r\033[K{line}")
+            if self._visible and line == self._last_line:
+                return
+            self._stream.write(f"\r{line}\033[K")
             self._stream.flush()
             self._visible = True
+            self._last_line = line
 
     def clear(self) -> None:
         if not self._enabled:
             return
         with self._lock:
-            if not self._visible:
-                return
-            self._stream.write("\r\033[K")
-            self._stream.flush()
-            self._visible = False
+            self._clear_locked()
+
+    @contextlib.contextmanager
+    def suspend(self) -> Generator[None, None, None]:
+        """Clear the status bar and hold its lock while printing terminal lines."""
+        if not self._enabled:
+            yield
+            return
+        with self._lock:
+            self._clear_locked()
+            yield
+
+    def _clear_locked(self) -> None:
+        if not self._visible:
+            return
+        self._stream.write("\r\033[K")
+        self._stream.flush()
+        self._visible = False
+        self._last_line = None
 
 
 def print_input_devices() -> None:
