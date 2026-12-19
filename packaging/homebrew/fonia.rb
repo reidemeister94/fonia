@@ -1,12 +1,12 @@
 # Copy to https://github.com/reidemeister94/homebrew-tap as Formula/fonia.rb
 # Update url and sha256 on each tagged release:
-#   curl -sL https://github.com/reidemeister94/fonia/archive/refs/tags/v0.2.0.tar.gz | shasum -a 256
+#   curl -sL https://github.com/reidemeister94/fonia/archive/refs/tags/v0.2.1.tar.gz | shasum -a 256
 
 class Fonia < Formula
   desc "Local multilingual speech-to-text CLI and warm daemon for Apple Silicon"
   homepage "https://github.com/reidemeister94/fonia"
-  url "https://github.com/reidemeister94/fonia/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "75854201cd3dc9396fbf565829a24e927d151c6d6cb6de899efcffe20963d05f"
+  url "https://github.com/reidemeister94/fonia/archive/refs/tags/v0.2.1.tar.gz"
+  sha256 "af7df49a441adb5545e1668339e67bbd883ed19242f23639b9771d32b3c677d6"
   license "MIT"
 
   depends_on :macos
