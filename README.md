@@ -168,11 +168,7 @@ Measured on **Apple M4 Pro (48 GB)** on a **4-minute voice memo (242.81 s, `.qta
 
 ## Architecture
 
-![From audio to text](docs/architecture/img/index.png)
-
-![Inside the batched MLX engine](docs/architecture/img/mlx_engine.png)
-
-See [Architecture Atlas](docs/architecture/README.md) for all system, runtime, and data-flow diagrams, and [Architecture Guide](docs/architecture.md) for detailed explanations.
+See [Architecture Atlas](docs/architecture/README.md) for the system, runtime, MLX engine, and data-contract diagrams, and [Architecture Guide](docs/architecture.md) for detailed explanations.
 
 ## Documentation
 
