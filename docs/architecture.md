@@ -141,7 +141,7 @@ The `fonia` package is organized into 12 modules (`__main__.py`, `cli.py`, `mode
 | `nano` | `fast`, `cohere-nano` | `mlx-community/cohere-transcribe-2.0-nano-8bit` | Batched MLX | 14 + `auto` | ~0.7 GiB | ~113x RT | Yes |
 | `parakeet` | `parakeet-v3` | `mlx-community/parakeet-tdt-0.6b-v3` | MLX-Audio | 25 European | ~1.5 GiB | ~100x+ RT | No |
 | `qwen` | `qwen3` | `mlx-community/Qwen3-ASR-1.7B-8bit` | MLX-Audio | 30 + `auto` | ~2.5 GiB | ~30x RT | No |
-| `whisper` | `whisper-turbo` | `mlx-community/whisper-large-v3-turbo` | MLX-Audio | 99 + `auto` | ~1.6 GiB | ~40x RT | No |
+| `whisper` | `whisper-turbo` | `mlx-community/whisper-large-v3-turbo-asr-fp16` | MLX-Audio | 99 + `auto` | ~1.6 GiB | ~40x RT | No |
 
 ### Configuration Layer (`fonia/config.py`)
 

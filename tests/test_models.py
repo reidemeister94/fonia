@@ -100,7 +100,9 @@ class ModelsCatalogTests(unittest.TestCase):
         )
         self.assertEqual(resolve_model_id("parakeet-v3"), "mlx-community/parakeet-tdt-0.6b-v3")
         self.assertEqual(resolve_model_id("qwen3"), "mlx-community/Qwen3-ASR-1.7B-8bit")
-        self.assertEqual(resolve_model_id("whisper-turbo"), "mlx-community/whisper-large-v3-turbo")
+        self.assertEqual(
+            resolve_model_id("whisper-turbo"), "mlx-community/whisper-large-v3-turbo-asr-fp16"
+        )
         self.assertEqual(resolve_model_id("  org/custom-asr-model  "), "org/custom-asr-model")
         self.assertEqual(resolve_model_id("/tmp/local-model"), "/tmp/local-model")
 

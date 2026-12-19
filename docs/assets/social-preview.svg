@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0F17" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)" />
+  <rect x="40" y="40" width="1200" height="560" rx="16" fill="none" stroke="#1F2937" stroke-width="2" />
+
+  <!-- Waveform emblem -->
+  <g transform="translate(116, 154)" fill="url(#wave)">
+    <rect x="0" y="48" width="12" height="44" rx="6" opacity="0.65" />
+    <rect x="24" y="28" width="12" height="84" rx="6" opacity="0.8" />
+    <rect x="48" y="8" width="12" height="124" rx="6" />
+    <rect x="72" y="34" width="12" height="72" rx="6" opacity="0.9" />
+    <rect x="96" y="18" width="12" height="104" rx="6" />
+    <rect x="120" y="44" width="12" height="52" rx="6" opacity="0.85" />
+    <rect x="144" y="24" width="12" height="92" rx="6" opacity="0.95" />
+    <rect x="168" y="54" width="12" height="32" rx="6" opacity="0.65" />
+  </g>
+
+  <!-- Wordmark -->
+  <text x="344" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="112" font-weight="700" letter-spacing="10" fill="#F9FAFB">FONIA</text>
+
+  <!-- Technical subtitle -->
+  <text x="116" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="32" font-weight="500" fill="#E5E7EB">
+    Local multilingual speech-to-text CLI &amp; warm daemon for Apple Silicon
+  </text>
+
+  <!-- Concise specs line -->
+  <text x="116" y="428" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" fill="#9CA3AF">
+    Batched MLX · 86-88x RT · 0% silence hallucinations · txt / md / json / srt / vtt
+  </text>
+
+  <!-- Bottom install hint -->
+  <text x="116" y="514" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="21" fill="#38BDF8">
+    github.com/reidemeister94/fonia
+  </text>
+</svg>

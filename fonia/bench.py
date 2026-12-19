@@ -1291,6 +1291,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmp_p.add_argument("--markdown", type=Path, default=None, help="Path to write Markdown diff.")
 
+    pub_p = subparsers.add_parser(
+        "public",
+        help="Run reproducible head-to-head benchmark on public LibriSpeech test-clean audio.",
+    )
+    pub_p.add_argument(
+        "--engines",
+        default="fonia,stock,whisper,parakeet",
+        help="Comma-separated engines to compare (fonia,stock,bf16,nano,whisper,parakeet,qwen).",
+    )
+    pub_p.add_argument(
+        "--audio",
+        type=Path,
+        default=None,
+        help="Optional local audio file (defaults to cached LibriSpeech test-clean chapter).",
+    )
+    pub_p.add_argument(
+        "--reference",
+        type=Path,
+        default=None,
+        help="Optional reference transcript path for WER/CER.",
+    )
+    pub_p.add_argument(
+        "-l",
+        "--language",
+        default="en",
+        help="Language code for the benchmark audio (default: en).",
+    )
+    pub_p.add_argument("--runs", type=int, default=2, help="Measured repeats per engine.")
+    pub_p.add_argument("--warmup", type=int, default=1, help="Warmup repeats per engine.")
+    pub_p.add_argument(
+        "--skip-noise",
+        action="store_true",
+        help="Skip the 15 s synthetic pink-noise hallucination check.",
+    )
+    pub_p.add_argument("--out", type=Path, default=None, help="Path to write JSON report.")
+    pub_p.add_argument("--markdown", type=Path, default=None, help="Path to write Markdown report.")
+
     return parser
 
 
@@ -1298,7 +1335,7 @@ def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
     tokens = list(sys.argv[1:] if argv is None else argv)
     if not tokens:
         return ["run"]
-    if tokens[0] in {"run", "compare", "-h", "--help"}:
+    if tokens[0] in {"run", "compare", "public", "-h", "--help"}:
         return tokens
     return ["run", *tokens]
 
@@ -1371,6 +1408,50 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0 if comparison["passed"] else 1
 
 
+def _cmd_public(args: argparse.Namespace) -> int:
+    from fonia.public_bench import (
+        format_public_benchmark_markdown,
+        parse_engine_list,
+        run_public_benchmark,
+    )
+
+    if args.runs < 1:
+        print("Error: --runs must be >= 1", file=sys.stderr)
+        return 2
+    if args.warmup < 0:
+        print("Error: --warmup must be >= 0", file=sys.stderr)
+        return 2
+    if args.audio is not None and not args.audio.is_file():
+        print(f"Error: audio file not found: {args.audio}", file=sys.stderr)
+        return 1
+    if args.reference is not None and not args.reference.is_file():
+        print(f"Error: reference file not found: {args.reference}", file=sys.stderr)
+        return 1
+
+    try:
+        engines = parse_engine_list(args.engines)
+        report = run_public_benchmark(
+            engines=engines,
+            audio_path=args.audio,
+            reference_path=args.reference,
+            language=args.language,
+            runs=args.runs,
+            warmup=args.warmup,
+            noise_seconds=0.0 if args.skip_noise else 15.0,
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    markdown = format_public_benchmark_markdown(report)
+    if args.out is not None:
+        _write_text_file(args.out, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    if args.markdown is not None:
+        _write_text_file(args.markdown, markdown)
+    sys.stdout.write(markdown)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(_normalize_argv(argv))
@@ -1378,6 +1459,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "compare":
         return _cmd_compare(args)
+    if args.command == "public":
+        return _cmd_public(args)
     return 2
 
 

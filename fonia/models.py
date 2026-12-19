@@ -152,7 +152,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
     ModelPreset(
         name="whisper",
         aliases=("whisper-turbo",),
-        model_id="mlx-community/whisper-large-v3-turbo",
+        model_id="mlx-community/whisper-large-v3-turbo-asr-fp16",
         engine="MLX-Audio",
         languages_label="99 + auto",
         supported_languages=None,
