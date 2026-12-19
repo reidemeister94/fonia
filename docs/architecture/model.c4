@@ -1,0 +1,128 @@
+// System context, containers, components, and MLX engine internals for Fonia.
+model {
+  user = actor 'User' {
+    description 'Runs fonia CLI commands and dictates audio into the mic.'
+  }
+
+  audio_files = store 'Audio Files' {
+    description 'Local recordings in WAV, FLAC, M4A, MP3, or spatial QTA.'
+  }
+
+  microphone = external 'Microphone / CoreAudio' {
+    description 'Captures live 16 kHz mono float32 audio via PortAudio.'
+  }
+
+  ffmpeg = external 'FFmpeg' {
+    description 'Decodes non-WAV formats into a 16 kHz f32le stdout pipe.'
+  }
+
+  mlx_gpu = external 'Apple Silicon MLX' {
+    description 'Unified Memory GPU running Cohere 2 8-bit (~2.3 GiB) or presets.'
+  }
+
+  hf_hub = external 'Hugging Face Hub' {
+    description 'Hosts Cohere, Parakeet, Qwen3, Whisper; local cache <1 ms.'
+  }
+
+  outputs = store 'Markdown / stdout' {
+    description 'Plain text on stdout, .md transcripts, and JSON profiles.'
+  }
+
+  launchd = external 'LaunchAgent' {
+    description 'macOS launchd service io.fonia.daemon started at login.'
+  }
+
+  fonia = system 'Fonia' {
+    description 'Multilingual Apple Silicon speech-to-text CLI & warm daemon.'
+
+    cli = container 'CLI Orchestrator' {
+      description 'Unified fonia CLI, config.toml defaults, models, cold fallback.'
+    }
+
+    audio = component 'Audio Loader' {
+      description 'WAV/FLAC soundfile fast-path and ffmpeg pcm_f32le pipe.'
+    }
+
+    live = container 'Live Pipeline' {
+      description 'Pre-allocated buffer, SpeechSegmenter, async worker, filter.'
+    }
+
+    daemon = container 'Warm MLX Daemon' {
+      description 'Resident daemon.sock (0o600), flock guard, warmup, model_lock.'
+    }
+
+    backend = component 'Speech Backend' {
+      description 'Presets (Cohere, Parakeet, Qwen, Whisper) & auto/14-lang API.'
+    }
+
+    mlx_engine = component 'Batched MLX Engine' {
+      description 'Vectorized splitting, B_enc=2 encoder, B_dec=12 decoder.'
+
+      splitter = component 'Quiet Splitter' {
+        description 'Vectorized NumPy split into <=35 s chunks at quietest 100 ms.'
+      }
+
+      encoder = component 'Conformer Encoder' {
+        description '128-mel frontend, 8x subsampler, B_enc=2, eval every 16 layers.'
+      }
+
+      decoder = component 'Batched Decoder' {
+        description 'B_dec=12 greedy loop with 8-step EOS dynamic batch compaction.'
+      }
+
+      live_decode = component 'Live Decoder' {
+        description 'Single-chunk B=1 loop with pre-sized KV cache and async_eval.'
+      }
+
+      detokenizer = component 'Detokenizer' {
+        description 'Restores chronological chunk order, decodes tokens, joins text.'
+      }
+    }
+
+    profiling = component 'Profiling & Metrics' {
+      description 'Collects MLX memory, stage timings, RTFx, and JSON reports.'
+    }
+
+    bench = container 'Benchmark Harness' {
+      description 'Isolated private daemon measuring startup, RTFx, WER, noise.'
+    }
+
+    markdown = component 'Markdown Writer' {
+      description 'Formats and writes UTF-8 Markdown transcripts with metadata.'
+    }
+  }
+
+  // System context relationships
+  user -[control]-> fonia 'fonia commands'
+  audio_files -[audio]-> fonia 'recorded audio'
+  microphone -[audio]-> fonia '16 kHz PCM'
+  launchd -[control]-> fonia 'starts daemon'
+  fonia -[audio]-> ffmpeg 'decode & resample'
+  fonia -[ipc]-> mlx_gpu 'Metal graphs'
+  fonia -[data]-> hf_hub 'first download'
+  fonia -[data]-> outputs 'text & .md'
+
+  // Component boundaries
+  fonia.bench -[control]-> fonia.cli 'runs CLI gates'
+  fonia.bench -[audio]-> fonia.audio 'loads bench audio'
+  fonia.cli -[data]-> fonia.markdown 'writes .md'
+  fonia.cli -[control]-> fonia.live 'fonia live'
+  fonia.cli -[ipc]-> fonia.daemon 'transcribe_file'
+  fonia.cli -[audio]-> fonia.audio 'cold decode'
+  fonia.live -[data]-> fonia.markdown 'appends chunks'
+  fonia.live -[ipc]-> fonia.daemon 'zero-copy PCM'
+  fonia.daemon -[audio]-> fonia.audio 'decode outside lock'
+  fonia.daemon -[data]-> fonia.profiling 'returns metrics'
+  fonia.daemon -[ipc]-> fonia.backend 'model_lock infer'
+  fonia.audio -[audio]-> fonia.backend '16 kHz float32'
+  fonia.backend -[data]-> fonia.profiling 'stage timings'
+  fonia.backend -[ipc]-> fonia.mlx_engine 'cohere_asr_v2'
+  fonia.mlx_engine -[data]-> fonia.profiling 'MLX memory & tokens'
+
+  // MLX engine internal flow
+  fonia.mlx_engine.splitter -[audio]-> fonia.mlx_engine.encoder '<=35 s chunks'
+  fonia.mlx_engine.encoder -[data]-> fonia.mlx_engine.decoder 'N > 1 · B_dec=12'
+  fonia.mlx_engine.encoder -[data]-> fonia.mlx_engine.live_decode 'N == 1 · B=1'
+  fonia.mlx_engine.decoder -[data]-> fonia.mlx_engine.detokenizer 'reordered IDs'
+  fonia.mlx_engine.live_decode -[data]-> fonia.mlx_engine.detokenizer 'token IDs'
+}

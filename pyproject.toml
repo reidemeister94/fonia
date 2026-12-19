@@ -1,0 +1,78 @@
+[project]
+name = "fonia"
+version = "0.2.0"
+description = "Fast local multilingual speech-to-text CLI and warm daemon for Apple Silicon."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = [
+  "speech-to-text",
+  "asr",
+  "multilingual",
+  "mlx",
+  "apple-silicon",
+  "cohere",
+  "transcription",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+  "huggingface_hub",
+  "mlx>=0.33.0",
+  "mlx-audio==0.6.12",
+  "numpy",
+  "sentencepiece",
+  "sounddevice",
+  "soundfile",
+]
+
+[project.urls]
+Homepage = "https://github.com/reidemeister94/fonia"
+Repository = "https://github.com/reidemeister94/fonia"
+Issues = "https://github.com/reidemeister94/fonia/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=6.0",
+  "ruff==0.16.*",
+  "ty>=0.0.1a7",
+]
+
+[project.scripts]
+fonia = "fonia.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["fonia*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+
+[tool.ty.analysis]
+respect-type-ignore-comments = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

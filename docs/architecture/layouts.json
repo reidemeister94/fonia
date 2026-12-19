@@ -1,0 +1,9 @@
+{
+  "index": ["System", "fonia", "user audio_files microphone / ffmpeg fonia outputs / launchd mlx_gpu hf_hub"],
+  "components": ["System", "daemon", "markdown cli bench / live daemon audio / profiling backend mlx_engine"],
+  "mlx_engine": ["Engine", "decoder", "splitter encoder decoder / live_decode detokenizer metrics"],
+  "file_flow": ["Runtime", "", ""],
+  "live_flow": ["Runtime", "", ""],
+  "daemon_ipc": ["Runtime", "", ""],
+  "data_model": ["Data", "ipc_frame", "fonia_config audio_segment loaded_audio / model_preset ipc_frame transcript / transcription_result metrics profile_report"]
+}

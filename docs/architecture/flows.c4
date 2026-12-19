@@ -1,0 +1,83 @@
+// Step-by-step runtime sequence flows. Read rows top to bottom; dashed teal arrows are responses.
+views {
+  dynamic view file_flow {
+    variant sequence
+    title 'File transcription flow'
+    description 'Warm daemon path sends a ~120 B JSON path and decodes outside model_lock; cold path overlaps decode with MLX load.'
+    user -> fonia.cli 'fonia file.m4a [-l auto|it] [-m preset] [-o out.md]'
+    fonia.cli -> fonia.cli 'Load config.toml, resolve preset, validate file'
+    alt {
+      when 'Path A · Warm daemon active & model matches (default)' {
+        fonia.cli -> fonia.daemon 'connect(daemon.sock, 0.2 s) + info() check'
+        fonia.cli <- fonia.daemon 'model_id matches (protocol v2)'
+        fonia.cli -> fonia.daemon 'transcribe_file(path, lang) (~120 B JSON)'
+        fonia.daemon -> fonia.audio 'Decode OUTSIDE model_lock (WAV/FLAC or ffmpeg)'
+        fonia.daemon <- fonia.audio 'LoadedAudio (16 kHz mono float32)'
+        fonia.daemon -> fonia.backend 'Acquire model_lock & run MLX inference'
+        fonia.daemon <- fonia.backend 'TranscriptionResult (text + metrics)'
+        fonia.cli <- fonia.daemon 'JSON reply {text, audio_strategy, metrics}'
+      }
+      else 'Path B · Parallel cold fallback (--no-daemon or mismatch)' {
+        fonia.cli -> fonia.audio 'Worker thread: soundfile or ffmpeg pcm_f32le pipe'
+        fonia.cli -> fonia.backend 'Main thread: HF cache <1 ms + MLX load (-85 MB)'
+        fonia.cli -> fonia.backend 'transcribe_waveform_detailed(samples)'
+        fonia.cli <- fonia.backend 'TranscriptionResult (text + metrics)'
+      }
+    }
+    opt 'Emit transcript and optional --profile report' {
+      fonia.cli -> outputs 'Print stdout or write UTF-8 .md (+ profile JSON)'
+    }
+  }
+
+  dynamic view live_flow {
+    variant sequence
+    title 'Live microphone pipeline'
+    description 'fonia live: CoreAudio capture, hysteresis segmentation, async worker, zero-copy PCM IPC, and graceful Ctrl-C drain.'
+    loop 'While fonia live captures mic audio (16 kHz mono f32)' {
+      microphone -> fonia.live 'CoreAudio callback put_nowait -> audio_queue(256)'
+      fonia.live -> fonia.live 'Pre-allocated buffer emits 0.25 s float32 frames'
+      fonia.live -> fonia.live 'SpeechSegmenter: hysteresis 0.65x, post-roll, soft-split'
+      fonia.live -> fonia.live 'Submit AudioSegment -> worker queue(8, drop_oldest)'
+    }
+    fonia.live -> fonia.daemon 'Async worker sends zero-copy PCM to daemon.sock'
+    fonia.daemon -> fonia.backend 'recv_into(f32) -> model_lock -> B=1 async_eval'
+    fonia.daemon <- fonia.backend 'TranscriptionResult (text + latency metrics)'
+    fonia.live <- fonia.daemon 'JSON reply {ok, text, metrics}'
+    opt 'should_emit_live_text accepts (script check, blocklist, length)' {
+      fonia.live -> outputs 'Clear TTY status bar & write stdout or live .md'
+    }
+    alt {
+      when '1st Ctrl-C (graceful drain)' {
+        fonia.live -> fonia.live 'segmenter.flush() + worker.close(drain=True)'
+      }
+      else '2nd Ctrl-C during drain (immediate abort)' {
+        fonia.live -> fonia.live 'worker.close(drain=False) -> exit 130'
+      }
+    }
+  }
+
+  dynamic view daemon_ipc {
+    variant sequence
+    title 'Warm daemon lifecycle and zero-copy IPC'
+    description 'Exclusive flock prevents duplicate weights, warmup compiles Metal kernels, and SIGTERM drains active inference cleanly.'
+    user -> fonia.cli 'fonia daemon start | restart [-m preset]'
+    fonia.cli -> fonia.daemon 'Spawn daemon & acquire daemon.lock (LOCK_EX)'
+    fonia.daemon -> fonia.backend 'Load resolved model & 0.5 s silence warmup'
+    fonia.daemon -> fonia.daemon 'Bind ~/.cache/fonia/daemon.sock (0o600) & pid'
+    fonia.cli -> fonia.daemon 'Poll info() until ready (protocol v2)'
+    fonia.cli <- fonia.daemon '{ok, model_id, pid, uptime_seconds}'
+    opt 'File client · transcribe_file (~120 B JSON)' {
+      fonia.cli -> fonia.daemon 'transcribe_file(path, language, verbatim)'
+      fonia.daemon -> fonia.audio 'load_audio_waveform() outside model_lock'
+      fonia.daemon -> fonia.backend 'Infer under model_lock & return JSON'
+    }
+    opt 'Live client · zero-copy binary PCM frame' {
+      fonia.cli -> fonia.daemon 'transcribe + sendall(memoryview) -> recv_into(f32)'
+      fonia.daemon -> fonia.backend 'Infer under model_lock & return JSON'
+    }
+    user -> fonia.cli 'fonia daemon status'
+    fonia.cli -> fonia.daemon 'info() (<1 ms, replies even while GPU busy)'
+    user -> fonia.cli 'fonia daemon stop'
+    fonia.cli -> fonia.daemon 'SIGTERM -> stop accept, drain model_lock, unlink'
+  }
+}

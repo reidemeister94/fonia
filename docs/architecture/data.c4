@@ -1,0 +1,81 @@
+// Domain objects, immutable records, and binary IPC wire contract.
+model {
+  fonia_config = entity 'FoniaConfig' {
+    technology 'frozen · config.py'
+    description '~/.config/fonia/config.toml · language · model · verbatim'
+  }
+
+  model_preset = entity 'ModelPreset' {
+    technology 'frozen · models.py'
+    description 'default · bf16 · nano · parakeet · qwen · whisper · langs'
+  }
+
+  loaded_audio = entity 'LoadedAudio' {
+    technology 'frozen · audio.py'
+    description 'samples (f32) · sample_rate · duration_seconds · strategy'
+  }
+
+  audio_segment = entity 'AudioSegment' {
+    technology 'frozen · live.py'
+    description 'samples (f32) · duration_s · speech_s · voiced_frames/ratio'
+  }
+
+  ipc_frame = snapshot 'IpcFrame' {
+    technology 'wire v2 · daemon.py'
+    description 'uint32 len · JSON <=64 KiB · f32 PCM <=512 MiB · zero-copy'
+  }
+
+  transcription_result = entity 'TranscriptionResult' {
+    technology 'frozen · backend.py'
+    description 'text · TranscriptionMetrics · MLX & MLX-Audio backend'
+  }
+
+  metrics = entity 'TranscriptionMetrics' {
+    technology 'frozen · profiling.py'
+    description 'infer/split/encode/decode_s · chunks · B_enc/B_dec · rtfx'
+  }
+
+  profile_report = snapshot 'ProfileReport' {
+    technology 'frozen · profiling.py'
+    description 'mode · execution_path · prepare/load/ipc/total_s · max_rss_mb'
+  }
+
+  transcript = snapshot 'MarkdownTranscript' {
+    technology 'output · markdown.py'
+    description 'source · model_id · language · ISO timestamp · body text'
+  }
+
+  // Engine to metrics link
+  fonia.mlx_engine.detokenizer -[data]-> metrics 'text & timings'
+
+  // Data model relationships
+  fonia_config -[contract]-> model_preset 'resolve_model_id()'
+  fonia_config -[contract]-> ipc_frame 'defaults & lang'
+  model_preset -[contract]-> ipc_frame 'model_id'
+  audio_segment -[contract]-> ipc_frame 'zero-copy PCM'
+  loaded_audio -[contract]-> ipc_frame 'path or f32'
+  loaded_audio -[data]-> transcript 'source metadata'
+  ipc_frame -[data]-> transcript 'decoded text'
+  ipc_frame -[data]-> transcription_result 'text + metrics'
+  ipc_frame -[data]-> metrics 'JSON metrics'
+  transcription_result -[contract]-> metrics 'metrics payload'
+  metrics -[contract]-> profile_report 'from_metrics()'
+}
+
+views {
+  view data_model {
+    title 'Domain objects and wire contracts'
+    description 'Single-owner dataclasses across config, model presets, audio, zero-copy IPC v2, profiling, and Markdown output.'
+    include
+      fonia_config,
+      audio_segment,
+      loaded_audio,
+      model_preset,
+      ipc_frame,
+      transcript,
+      transcription_result,
+      metrics,
+      profile_report
+    autoLayout TopBottom
+  }
+}

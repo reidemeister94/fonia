@@ -1,0 +1,55 @@
+// Node roles and semantic edge styles stay consistent across all views.
+specification {
+  color ink #142B40
+  color service #205FBD
+  color process #00796E
+  color persistence #7054BB
+  color device #486176
+  color stream #BD4F2C
+
+  element actor {
+    style { shape person; color ink }
+  }
+  element external {
+    style { color device }
+  }
+  element system {
+    style { color ink }
+  }
+  element container {
+    style { color service }
+  }
+  element component {
+    style { color process }
+  }
+  element store {
+    style { shape storage; color persistence }
+  }
+  element entity {
+    style { color persistence }
+  }
+  element snapshot {
+    style { color process }
+  }
+
+  relationship audio {
+    color stream
+    line solid
+  }
+  relationship ipc {
+    color service
+    line dashed
+  }
+  relationship control {
+    color slate
+    line dotted
+  }
+  relationship data {
+    color process
+    line dashed
+  }
+  relationship contract {
+    color persistence
+    line solid
+  }
+}

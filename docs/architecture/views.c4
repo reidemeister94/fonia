@@ -1,0 +1,38 @@
+// Structural views: system context, component boundaries, and batched MLX engine internals.
+views {
+  view index {
+    title 'From audio to text'
+    description 'Local Apple Silicon CLI and warm daemon converting audio files and live speech to multilingual text.'
+    include user, audio_files, microphone, ffmpeg, fonia, outputs, launchd, mlx_gpu, hf_hub
+    autoLayout TopBottom
+  }
+
+  view components of fonia {
+    title 'Core components and boundaries'
+    description 'Nine focused areas separate unified CLI, config/presets, audio decoding, live capture, daemon, MLX engine, and profiling.'
+    include
+      fonia.markdown,
+      fonia.cli,
+      fonia.bench,
+      fonia.live,
+      fonia.daemon,
+      fonia.audio,
+      fonia.profiling,
+      fonia.backend,
+      fonia.mlx_engine
+    autoLayout TopBottom
+  }
+
+  view mlx_engine of fonia.mlx_engine {
+    title 'Inside the batched MLX engine'
+    description 'Quiet-boundary splitting feeds B_enc=2 encoding, then forks into B_dec=12 compacted decoding or B=1 live decoding.'
+    include
+      fonia.mlx_engine.splitter,
+      fonia.mlx_engine.encoder,
+      fonia.mlx_engine.decoder,
+      fonia.mlx_engine.live_decode,
+      fonia.mlx_engine.detokenizer,
+      metrics
+    autoLayout TopBottom
+  }
+}

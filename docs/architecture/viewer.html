@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture | Fonia</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; color: #142b40; font: 15px/1.4 system-ui, sans-serif; background: #e8eff3;
+  display: grid; height: 100dvh; grid-template-columns: 284px 1fr; grid-template-rows: auto minmax(0,1fr) }
+nav { grid-row: span 2; overflow: auto; padding: 18px 12px; color: white; background: #122a3e }
+h1 { margin: 4px 12px 24px; font-size: 20px; letter-spacing: -.5px }
+h2 { font-size: 12px; text-transform: uppercase; margin: 18px 12px 6px; letter-spacing: 1.5px; color: #82dbd0 }
+a { display: flex; padding: 8px 12px; gap: 12px; border-radius: 6px; font-size: 14px; color: #dfebf5; text-decoration: none }
+a::before { content: attr(data-num); font: 12px/20px monospace; color: #9fb6cb }
+a:hover { background: #26445c }
+a[aria-current] { color: white; background: #006f68 }
+a[aria-current]::before { color: #cbfcf3 }
+header { background: white; display: flex; align-items: center; padding: 12px 20px; gap: 8px; border-bottom: 1px solid #d1dfe7 }
+output { font-variant-numeric: tabular-nums; min-width: 62px; text-align: center }
+button,select { color: inherit; background: white; border: 1px solid #c9d6df; border-radius: 7px;
+  padding: 0 12px; font: 600 14px system-ui; height: 38px; cursor: pointer }
+button:hover { background: #edf5f8 }
+button:disabled { opacity: .4; cursor: default }
+select, aside { display: none }
+#zoom { margin-left: auto }
+main { overflow: auto; min-width: 0; padding: 22px; display: flex }
+section { margin: auto; flex: none; width: min(100%, calc((100dvh - 110px) * var(--ratio)));
+  border-radius: 12px; box-shadow: 0 6px 26px #142b4012, 0 1px 3px #142b4020; overflow: hidden }
+svg { width: 100%; height: auto; display: block }
+main.large section { width: max(100%,1500px) }
+@media (max-width: 960px) {
+  nav { display: none }
+  body { grid-template-columns: 100% }
+  header { flex-wrap: wrap; padding: 8px; gap: 6px }
+  select { display: block; width: 100% }
+  main { padding: 8px }
+  button { padding: 0 9px }
+  output { min-width: 48px; font-size: 13px }
+  section { width: 100% }
+  main.large section { width: 1120px }
+}
+@media screen and (max-width: 700px) {
+  main:not(.large) aside { display: block; background: white; padding: 1px 18px; overflow-wrap: anywhere }
+  ol,ul { padding-left: 22px }
+  li { border-top: 1px solid #dfe7ec; padding: 10px 0 }
+  li::marker { color: #00796e }
+  strong { display: block; color: #006f68 }
+}
+@page { size: A4 landscape; margin: 8mm }
+@media print {
+  header, nav { display: none }
+  body, main, section[hidden] { display: block; height: auto; overflow: visible; background: white; padding: 0 }
+  main section, main.large section { width: 100%; box-shadow: none; break-inside: avoid; border-radius: 0 }
+  section + section { break-before: page }
+  svg { height: 192mm }
+}
+</style>
+<nav aria-label="Contents"><h1>Fonia</h1></nav>
+<header>
+  <select aria-label="Diagram"></select>
+  <button id="prev" aria-label="Previous">←</button>
+  <output></output>
+  <button id="next" aria-label="Next">→</button>
+  <button id="zoom">Zoom in</button>
+  <button id="save">Save SVG</button>
+</header>
+<main><!-- diagrams --></main>
+<script>
+const find = query => document.querySelector(query)
+const nav = find('nav'), select = find('select'), main = find('main')
+const pages = Array.from(main.children)
+let current, group
+const links = pages.map((page, i) => {
+  const box = page.querySelector('svg').viewBox.baseVal
+  page.style.setProperty('--ratio', box.width / box.height)
+  if (group !== page.dataset.group) {
+    group = page.dataset.group
+    const heading = document.createElement('h2')
+    heading.textContent = group
+    nav.append(heading)
+  }
+  const link = document.createElement('a')
+  link.textContent = page.querySelector('title').textContent
+  link.dataset.num = String(i+1).padStart(2,'0')
+  link.href = '#' + page.id
+  nav.append(link)
+  select.add(new Option(link.dataset.num + '   ' + link.textContent, page.id))
+  return link
+})
+function show() {
+  current = Math.max(0, pages.findIndex(page => '#' + page.id === location.hash))
+  pages.forEach((page, i) => {
+    page.hidden = i !== current
+    if (i === current) links[i].setAttribute('aria-current', 'page')
+    else links[i].removeAttribute('aria-current')
+  })
+  links[current].scrollIntoView({block:'nearest'})
+  select.selectedIndex = current
+  find('output').textContent = (current+1) + ' / ' + pages.length
+  find('#prev').disabled = current === 0
+  find('#next').disabled = current === pages.length-1
+  document.title = links[current].textContent + ' | Fonia'
+  main.scrollTo(0,0)
+}
+select.onchange = () => location.hash = select.value
+find('#prev').onclick = () => links[current-1]?.click()
+find('#next').onclick = () => links[current+1]?.click()
+find('#zoom').onclick = event => {
+  event.target.textContent = main.classList.toggle('large') ? 'Fit' : 'Zoom in'
+  main.scrollTo(0,0)
+}
+find('#save').onclick = () => {
+  const link = document.createElement('a')
+  const svg = new XMLSerializer().serializeToString(pages[current].querySelector('svg'))
+  link.href = URL.createObjectURL(new Blob([svg], {type:'image/svg+xml'}))
+  link.download = pages[current].id + '.svg'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href),1000)
+}
+window.onkeydown = event => {
+  if (event.target === select || event.altKey || event.metaKey || event.ctrlKey) return
+  if (event.key === 'ArrowLeft') find('#prev').click()
+  if (event.key === 'ArrowRight') find('#next').click()
+}
+window.onhashchange = show
+show()
+</script>
+</html>
