@@ -1,36 +1,36 @@
 # Render with: brew install vhs && vhs docs/demo.tape
-# Pre-warm the daemon first (`fonia daemon start`) and point SAMPLE_AUDIO to a real clip.
+# Prepare a demo directory with a 3-minute audio file (`chapter.wav`) and a 5 s clip (`clip.wav`),
+# and start the warm daemon (`fonia daemon start`) before recording.
 
 Output docs/assets/demo.gif
 
-Require fonia
-
 Set Shell "zsh"
-Set FontFamily "JetBrains Mono"
+Set FontFamily "Menlo"
 Set FontSize 16
-Set Width 980
-Set Height 520
-Set Padding 20
-Set Theme "TokyoNight"
-Set TypingSpeed 40ms
+Set Width 1120
+Set Height 580
+Set Padding 22
+Set Framerate 24
+Set Theme "Catppuccin Mocha"
+Set TypingSpeed 35ms
 
-Type "# 1. Transcribe a 4-minute voice memo with profiling (warm daemon, 88x RT)"
+Hide
+Type "export PS1='$ '"
 Enter
-Sleep 400ms
-Type "fonia sample.m4a --profile -o transcript.md"
+Type "cd /tmp/fonia-demo && clear"
 Enter
-Sleep 3.5s
+Sleep 300ms
+Show
 
-Type "# 2. Generate word-timed SRT subtitles on demand"
+Sleep 300ms
+Type "fonia chapter.wav --profile -o chapter.md"
 Enter
-Sleep 400ms
-Type "fonia sample.m4a --format srt | head -n 12"
-Enter
-Sleep 3.5s
+Sleep 4.2s
 
-Type "# 3. Pipe audio from stdin to structured JSON"
+Type "fonia clip.wav --format srt"
 Enter
-Sleep 400ms
+Sleep 2.5s
+
 Type "cat clip.wav | fonia - --format json | jq '{duration: .duration_seconds, text}'"
 Enter
 Sleep 2.5s

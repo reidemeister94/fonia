@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 ![Model: Apache 2.0](https://img.shields.io/badge/Model-Apache%202.0-D97706?style=flat-square)
 
-Local multilingual speech-to-text CLI and warm daemon for Apple Silicon using MLX. Up to 88x real-time, 0% hallucinations on silence, ~2.3 GiB active RAM, no network calls after model download.
+Local multilingual speech-to-text CLI and warm daemon for Apple Silicon using MLX. Transcribe audio and video files, dictate live from your microphone, pipe `stdin` into `jq`, batch-process folders, generate word-timed `.srt`/`.vtt` subtitles on demand, and switch between 6 MLX models (`Cohere 2`, `Nano`, `Parakeet`, `Qwen3`, `Whisper`) with one flag. Runs at **86-88x real-time** with **0% hallucinations on silence**, **~2.3 GiB active RAM**, and zero network calls after model download.
 
 ```bash
 uv tool install fonia                                       # or: brew install reidemeister94/tap/fonia
@@ -18,17 +18,20 @@ fonia *.m4a --out-dir transcripts/ --format md              # multi-file batch, 
 fonia live                                                  # live microphone dictation (<100 ms warm)
 ```
 
+![fonia terminal demo](docs/assets/demo.gif)
+
 ## Features
 
-- **Batched MLX engine (`fonia/mlx_engine.py`)**: runs `mlx-community/cohere-transcribe-2.0-8bit` on `mlx 0.33+` and `mlx-audio 0.6.12` with vectorized 35 s quiet-boundary splitting, `B_enc=2` Conformer encoding (3 syncs vs 48 per chunk), `B_dec=12` dynamic-compaction decoding, and 1-step `async_eval` pipelining for live chunks.
-- **Output formats for real pipelines (`--format txt|md|json|srt|vtt`)**: plain text, Markdown, `jq`-friendly JSON, and word-timed SRT/WebVTT subtitles. Cohere Transcribe 2 alignment heads (~85 MB) are loaded on demand from local safetensors only when `srt`, `vtt`, or `--word-timestamps` is requested, keeping the default path lightweight.
-- **Unix-composable input (`fonia -`, multi-file batch)**: pipe any format from `yt-dlp`, `ffmpeg`, or `sox` over `stdin` (`fonia -`), or transcribe directories/globs (`fonia *.m4a --out-dir out/`) while reusing one warm daemon connection or a single in-process model load.
-- **Multilingual and multi-model**: 14 languages plus `auto` by default, with `-m` switching to Cohere Nano (450M, ~0.7 GiB RAM), Parakeet TDT (25 European languages), Qwen3-ASR (30 languages), Whisper Large v3 Turbo (99 languages), or any Hugging Face MLX repo ID.
-- **No VAD required**: Cohere Transcribe 2 emits zero tokens on silence and pink noise, producing clean text by default and literal speech with `--verbatim`.
-- **Warm resident daemon**: `fonia daemon` keeps model weights loaded in Unified Memory (~2.3 GiB active) across file, stdin, and live commands, accepts per-request `-l`, `--verbatim`, `--max-new-tokens`, and `--word-timestamps` overrides, and switches models via `fonia daemon restart -m <preset>`.
-- **Zero-temp-file audio ingestion**: mono 16 kHz `.wav` and `.flac` files read directly through `soundfile` (`8 ms`); other formats (`.m4a`, `.qta`, `.mp3`, `.mp4`, etc.) stream through an in-memory `ffmpeg` `pcm_f32le` pipe.
-- **Non-blocking live dictation**: pre-allocated capture buffer, pause-based segmentation with hysteresis, pre/post-roll, soft-splitting, and opt-in `--adaptive-silence`, backed by a worker thread and zero-copy PCM IPC.
-- **Reproducible benchmarks & profiling**: `fonia bench public` downloads a public LibriSpeech `test-clean` chapter and benchmarks Fonia vs stock `mlx-audio`, Whisper Large v3 Turbo, and Parakeet TDT in isolated subprocesses; `--profile`, `--profile-json`, and `--debug` inspect per-stage timings.
+- **Fast batched MLX engine**: transcribes 3–4 minute recordings in 2–3 seconds (~86–88x real-time) on Apple Silicon using 8-bit Cohere Transcribe 2 (~2.3 GiB active RAM).
+- **Output formats for real pipelines**: export plain text, Markdown, structured JSON (`--format json`), or word-timed `.srt` / `.vtt` subtitles (alignment heads load on demand so normal runs stay lightweight).
+- **Unix-composable**: read any audio/video format from `stdin` (`fonia -`) or batch-process multiple files (`fonia *.m4a --out-dir out/`) in a single model load, with no temporary WAV files.
+- **Multilingual & multi-model**: 14 languages plus `auto` out of the box, with `-m` switching to Cohere Nano, Parakeet TDT, Qwen3-ASR, Whisper Large v3 Turbo, or any Hugging Face MLX repo.
+- **No VAD needed**: emits zero tokens on silence and background noise; clean punctuation by default or literal speech with `--verbatim`.
+- **Warm background daemon**: `fonia daemon` keeps weights resident in Unified Memory across file, `stdin`, and live dictation commands.
+- **Non-blocking live dictation**: continuous microphone capture with pause detection, adaptive silence threshold, and sub-100 ms warm response.
+- **Reproducible benchmarks & profiling**: `fonia bench public` compares Fonia head-to-head against stock `mlx-audio`, Whisper, and Parakeet on public LibriSpeech audio; `--profile` inspects per-stage timings.
+
+For implementation details (batched Conformer/decoder engine, zero-copy PCM IPC, and memory measurements), see the [Architecture Guide](docs/architecture.md).
 
 ## Setup
 
