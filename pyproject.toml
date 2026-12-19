@@ -1,6 +1,6 @@
 [project]
 name = "fonia"
-version = "0.2.1"
+version = "0.2.2"
 description = "Fast local multilingual speech-to-text CLI and warm daemon for Apple Silicon."
 readme = "README.md"
 license = "MIT"
